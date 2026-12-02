@@ -39,6 +39,8 @@ pub enum CardAction {
     Diff(PathBuf),
     /// Save a file the agent wrote.
     Save(PathBuf),
+    /// Discard the agent's unsaved edits in a file.
+    Revert(PathBuf),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -287,6 +289,9 @@ fn draw_unsaved(ui: &mut egui::Ui, i18n: &I18n, path: &Path) -> Option<CardActio
         }
         if ui.small_button(i18n.t("agent.save")).clicked() {
             action = Some(CardAction::Save(path.to_path_buf()));
+        }
+        if ui.small_button(i18n.t("agent.revert")).clicked() {
+            action = Some(CardAction::Revert(path.to_path_buf()));
         }
     });
     action

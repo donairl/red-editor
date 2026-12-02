@@ -2,7 +2,7 @@
 //! session, a prompt box with Send / Stop, and the controls to start a new
 //! session or restart the agent. The protocol lives in `crate::acp`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -52,6 +52,12 @@ pub struct AgentPanel {
     /// Another folder was opened while an agent ran: start it again there
     /// on the next frame (`poll_agent` has the context it needs).
     restart_in_new_folder: bool,
+    /// Previously sent prompts, oldest first.
+    prompt_history: Vec<String>,
+    /// Index into `prompt_history` while browsing with Up/Down.
+    history_cursor: Option<usize>,
+    /// Unsent draft saved when entering prompt history.
+    history_draft: String,
 }
 
 /// The `@` file picker: a query over the workspace's files.
@@ -79,6 +85,41 @@ impl AgentPanel {
             self.chips.remove(index);
         }
     }
+
+    fn record_history(&mut self, prompt: &str) {
+        let trimmed = prompt.trim();
+        if !trimmed.is_empty() && self.prompt_history.last().map(String::as_str) != Some(trimmed) {
+            self.prompt_history.push(trimmed.to_owned());
+        }
+        self.history_cursor = None;
+        self.history_draft.clear();
+    }
+
+    fn step_history(&mut self, older: bool) {
+        if self.prompt_history.is_empty() {
+            return;
+        }
+        if older {
+            let next = match self.history_cursor {
+                None => {
+                    self.history_draft = self.input.clone();
+                    self.prompt_history.len() - 1
+                }
+                Some(i) => i.saturating_sub(1),
+            };
+            self.history_cursor = Some(next);
+            self.input = self.prompt_history[next].clone();
+        } else if let Some(i) = self.history_cursor {
+            if i + 1 < self.prompt_history.len() {
+                let next = i + 1;
+                self.history_cursor = Some(next);
+                self.input = self.prompt_history[next].clone();
+            } else {
+                self.history_cursor = None;
+                self.input = std::mem::take(&mut self.history_draft);
+            }
+        }
+    }
 }
 
 /// What a click in the panel asks the app to do after drawing.
@@ -92,12 +133,16 @@ struct Clicks {
     open_settings: bool,
     open_folder: bool,
     save_all: bool,
+    revert_all: bool,
     sign_in: Option<String>,
     card: Option<CardAction>,
     open_picker: bool,
     close_picker: bool,
     pick: Option<PathBuf>,
     remove_chip: Option<usize>,
+    history_step: Option<bool>,
+    set_mode: Option<String>,
+    insert_command: Option<String>,
 }
 
 impl TextEditorApp {
@@ -129,7 +174,20 @@ impl TextEditorApp {
                 return;
             }
         };
-        let Some(root) = self.explorer.as_ref().map(|e| e.root().to_path_buf()) else {
+        let root = self
+            .explorer
+            .as_ref()
+            .map(|e| e.root().to_path_buf())
+            .or_else(|| {
+                self.active_tab()
+                    .current_path
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .filter(|p| p.is_dir())
+                    .map(Path::to_path_buf)
+            })
+            .or_else(|| std::env::current_dir().ok());
+        let Some(root) = root else {
             self.agent.start_error = Some(StartError::NoFolder);
             return;
         };
@@ -224,7 +282,7 @@ impl TextEditorApp {
         let unsaved = self.agent_unsaved_paths();
         let (picker_items, indexing) = self.picker_items(&ctx);
         let i18n = &self.i18n;
-        let AgentPanel { client, start_error, input, show_log, markdown, edits: _, chips, picker, note, restart_in_new_folder: _ } =
+        let AgentPanel { client, start_error, input, show_log, markdown, edits: _, chips, picker, note, restart_in_new_folder: _, prompt_history: _, history_cursor: _, history_draft: _ } =
             &mut self.agent;
         egui::Panel::right("agent_panel")
             .resizable(true)
@@ -250,6 +308,9 @@ impl TextEditorApp {
                             clicks.save_all = ui
                                 .small_button(i18n.t("agent.save_all"))
                                 .on_hover_text(i18n.t("agent.save_all_hint"))
+                                .clicked();
+                            clicks.revert_all = ui
+                                .small_button(i18n.t("agent.revert_all"))
                                 .clicked();
                         }
                     });
@@ -292,6 +353,41 @@ impl TextEditorApp {
                             .small_button("@")
                             .on_hover_text(i18n.t("agent.attach_file"))
                             .clicked();
+                        if !client.commands.is_empty() {
+                            ui.menu_button("/", |ui| {
+                                for cmd in &client.commands {
+                                    let row = ui
+                                        .button(format!("/{}", cmd.name))
+                                        .on_hover_text(&cmd.description);
+                                    if row.clicked() {
+                                        clicks.insert_command = Some(cmd.name.clone());
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        }
+                        if !client.modes.is_empty() {
+                            let current_id = client.current_mode.as_deref().unwrap_or("");
+                            let current_name = client
+                                .modes
+                                .iter()
+                                .find(|m| m.id == current_id)
+                                .map_or(current_id, |m| m.name.as_str());
+                            egui::ComboBox::from_id_salt("agent_mode")
+                                .selected_text(current_name)
+                                .show_ui(ui, |ui| {
+                                    for mode in &client.modes {
+                                        let selected = mode.id == current_id;
+                                        let mut resp = ui.selectable_label(selected, &mode.name);
+                                        if let Some(desc) = &mode.description {
+                                            resp = resp.on_hover_text(desc);
+                                        }
+                                        if resp.clicked() && !selected {
+                                            clicks.set_mode = Some(mode.id.clone());
+                                        }
+                                    }
+                                });
+                        }
                         if client.phase == Phase::Prompting {
                             clicks.stop = ui.button(i18n.t("agent.stop")).clicked();
                         } else {
@@ -313,6 +409,13 @@ impl TextEditorApp {
                             });
                             i.events.len() != before
                         });
+                    }
+                    if focused && !input.contains('\n') {
+                        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
+                            clicks.history_step = Some(true);
+                        } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
+                            clicks.history_step = Some(false);
+                        }
                     }
                     let response = ui.add(
                         egui::TextEdit::multiline(input)
@@ -409,10 +512,14 @@ impl TextEditorApp {
             }
             Some(CardAction::Diff(path)) => self.diff_agent_edit(&ctx, path),
             Some(CardAction::Save(path)) => self.save_agent_edit(&path),
+            Some(CardAction::Revert(path)) => self.revert_agent_edit(&path),
             None => {}
         }
         if clicks.save_all {
             self.save_all_agent_edits();
+        }
+        if clicks.revert_all {
+            self.revert_all_agent_edits();
         }
         if let Some(i) = clicks.remove_chip {
             self.agent.remove_chip(i);
@@ -427,7 +534,17 @@ impl TextEditorApp {
         if let Some(path) = clicks.pick.take() {
             self.add_agent_chip(Chip::file(path));
         }
+        if let Some(older) = clicks.history_step {
+            self.agent.step_history(older);
+        }
+        if let Some(cmd) = clicks.insert_command {
+            self.agent.input = format!("/{cmd} {}", self.agent.input.trim_start());
+            ctx.memory_mut(|m| m.request_focus(input_id()));
+        }
         if let Some(client) = &mut self.agent.client {
+            if let Some(mode_id) = clicks.set_mode {
+                client.set_mode(&mode_id, now);
+            }
             if clicks.stop {
                 client.cancel();
             }
@@ -437,6 +554,7 @@ impl TextEditorApp {
             if clicks.send {
                 let text = std::mem::take(&mut self.agent.input);
                 if client.send_prompt_with(&self.agent.chips, text.trim(), now) {
+                    self.agent.record_history(&text);
                     self.agent.chips.clear();
                     self.agent.note = None;
                 } else {
@@ -598,6 +716,11 @@ fn picker_id() -> egui::Id {
 
 fn input_id() -> egui::Id {
     egui::Id::unique("agent_prompt_input")
+}
+
+/// Whether the agent prompt or its `@` file picker holds keyboard focus.
+pub(crate) fn input_has_focus(ctx: &egui::Context) -> bool {
+    ctx.memory(|m| m.has_focus(input_id()) || m.has_focus(picker_id()))
 }
 
 fn draw_entry(
@@ -790,5 +913,57 @@ mod tests {
 
         run_frame_with_events(&ctx, click_events(gear.center()), |ui| app.show_agent_panel(ui));
         assert!(app.show_settings, "the gear did not open Settings");
+    }
+
+    #[test]
+    fn test_editor_shortcuts_are_ignored_while_agent_input_has_focus() {
+        use crate::app::test_support::*;
+        let ctx = egui::Context::default();
+        let mut app = TextEditorApp {
+            show_welcome: false,
+            show_agent: true,
+            ..Default::default()
+        };
+        app.active_tab_mut().text_content = "line 1\nline 2\n".to_owned();
+        run_frame_with_events(&ctx, Vec::new(), |ui| {
+            ui.ctx().memory_mut(|m| m.request_focus(input_id()));
+        });
+        assert!(input_has_focus(&ctx));
+
+        app.apply_shortcut(&ctx, crate::shortcuts::ShortcutAction::MoveLineDown);
+        assert_eq!(app.active_tab().text_content, "line 1\nline 2\n");
+    }
+
+    #[test]
+    fn test_prompt_history_steps_older_and_restores_draft() {
+        let mut panel = AgentPanel::default();
+        panel.record_history("first");
+        panel.record_history("second");
+        panel.record_history("second"); // consecutive duplicate ignored
+        panel.input = "draft".to_owned();
+
+        panel.step_history(true);
+        assert_eq!(panel.input, "second");
+        panel.step_history(true);
+        assert_eq!(panel.input, "first");
+        panel.step_history(true);
+        assert_eq!(panel.input, "first");
+
+        panel.step_history(false);
+        assert_eq!(panel.input, "second");
+        panel.step_history(false);
+        assert_eq!(panel.input, "draft");
+    }
+
+    #[test]
+    fn test_start_agent_without_workspace_does_not_fail_with_no_folder() {
+        let ctx = egui::Context::default();
+        let mut app = TextEditorApp::default();
+        app.agent_settings.command = "missing_acp_binary_for_test".to_owned();
+        app.start_agent(&ctx);
+        assert_eq!(
+            app.agent.start_error,
+            Some(StartError::NotFound("missing_acp_binary_for_test".to_owned()))
+        );
     }
 }

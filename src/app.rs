@@ -1359,12 +1359,21 @@ impl TextEditorApp {
         if self.pending_action.is_some() || self.show_about_modal || self.git_confirm.is_some() || self.pending_delete.is_some() {
             return;
         }
-        if (self.git_graph.is_some() || self.diff_view.is_some() || self.show_welcome) && action.needs_editor() {
+        let agent_focused = self.show_agent && crate::agent_panel::input_has_focus(ctx);
+        if (self.git_graph.is_some()
+            || self.diff_view.is_some()
+            || self.show_welcome
+            || agent_focused)
+            && action.needs_editor()
+        {
             return;
         }
         match action {
             ShortcutAction::NewTab => self.open_new_tab(),
             ShortcutAction::NewWindow => self.open_new_window(),
+            ShortcutAction::NewFile => {
+                self.new_file();
+            }
             ShortcutAction::CloseTab => self.trigger_close_tab(self.active_tab_index),
             ShortcutAction::OpenFile => self.trigger_open_file(),
             ShortcutAction::OpenFolder => self.trigger_open_folder(),
@@ -2010,6 +2019,28 @@ impl TextEditorApp {
         if let Some(explorer) = &mut self.explorer {
             explorer.begin_new(folder, false);
         }
+        true
+    }
+
+    /// File → New File… / Command Palette: uses the Explorer's inline name
+    /// field when a folder is open, or asks where to create and open a new
+    /// file when no workspace is open.
+    pub fn new_file(&mut self) -> bool {
+        self.new_file_with(pick_save_path)
+    }
+
+    fn new_file_with(&mut self, pick_path: impl FnOnce(&DocumentTab) -> Option<PathBuf>) -> bool {
+        if self.new_file_in_active_folder() {
+            return true;
+        }
+        let Some(path) = pick_path(self.active_tab()) else {
+            return false;
+        };
+        if let Err(err) = fs::write(&path, "") {
+            self.file_op_failed(&path, &err);
+            return false;
+        }
+        self.open_file_in_tab(path);
         true
     }
 
@@ -4272,6 +4303,26 @@ mod tests {
         assert_eq!(parent(&app), Some(EditTarget::NewFile { parent: dir.clone() }));
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_file(&outside);
+    }
+
+    #[test]
+    fn test_new_file_without_workspace_creates_and_opens_picked_file() {
+        let dir = folder_with_notes("new_file_no_ws");
+        let target = dir.join("created.txt");
+        let mut app = TextEditorApp::default();
+
+        assert!(!app.new_file_with(|_| None));
+        assert!(app.show_welcome);
+
+        assert!(app.new_file_with(|_| Some(target.clone())));
+        assert!(target.is_file());
+        assert!(!app.show_welcome);
+        assert_eq!(
+            app.active_tab().current_path.as_deref(),
+            Some(target.as_path())
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

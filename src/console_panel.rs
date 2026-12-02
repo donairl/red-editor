@@ -39,7 +39,11 @@ impl TextEditorApp {
     /// Starts a shell in the Console's folder, adds its tab and selects it.
     /// A shell that cannot start is reported in the status bar instead.
     fn spawn_console(&mut self, ctx: &egui::Context) -> bool {
-        match Terminal::spawn(ctx, &self.console_dir()) {
+        self.spawn_console_shell(ctx, None)
+    }
+
+    fn spawn_console_shell(&mut self, ctx: &egui::Context, shell: Option<&str>) -> bool {
+        match Terminal::spawn_shell(ctx, &self.console_dir(), shell) {
             Ok(console) => {
                 self.consoles.push(console);
                 self.active_console_index = self.consoles.len() - 1;
@@ -87,7 +91,7 @@ impl TextEditorApp {
             return;
         }
 
-        let (mut hide, mut kill, mut add) = (false, false, false);
+        let (mut hide, mut kill, mut add, mut pick_shell) = (false, false, false, None::<&'static str>);
         egui::Panel::bottom("console_panel")
             .resizable(true)
             .default_size(220.0)
@@ -117,6 +121,17 @@ impl TextEditorApp {
                             self.i18n.t("console.kill"),
                             paint_kill_icon,
                         );
+                        let shells = terminal::available_shells();
+                        if !shells.is_empty() {
+                            ui.menu_button("▾", |ui| {
+                                for shell in shells {
+                                    if ui.button(shell).clicked() {
+                                        pick_shell = Some(shell);
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        }
                         add = ui
                             .button("+")
                             .on_hover_text(self.i18n.t("view.new_console"))
@@ -126,6 +141,9 @@ impl TextEditorApp {
                 self.consoles[self.active_console_index].show(ui);
             });
 
+        if let Some(shell) = pick_shell {
+            self.spawn_console_shell(ui.ctx(), Some(shell));
+        }
         if add {
             self.spawn_console(ui.ctx());
         }

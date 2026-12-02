@@ -576,13 +576,10 @@ impl TextEditorApp {
         if item(ui, self.i18n.t("file.new_window"), &shortcuts::NEW_WINDOW) {
             self.open_new_window();
         }
-        // In the active file's folder; needs an open folder to put it in.
-        let new_file = ui.add_enabled(
-            self.explorer.is_some(),
-            egui::Button::new(self.i18n.t("explorer.new_file")),
-        );
-        if new_file.clicked() {
-            self.new_file_in_active_folder();
+        // In the active file's folder when a workspace is open, or via a
+        // save dialog when no folder is open.
+        if ui.button(self.i18n.t("explorer.new_file")).clicked() {
+            self.new_file();
             ui.close();
         }
         ui.separator();

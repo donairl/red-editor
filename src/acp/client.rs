@@ -12,7 +12,7 @@ use agent_client_protocol_schema::v1::{
     FileSystemCapabilities, Implementation, InitializeRequest, InitializeResponse,
     NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse, SessionId,
-    SessionNotification, SelectedPermissionOutcome,
+    SessionNotification, SessionUpdate, SetSessionModeRequest, SelectedPermissionOutcome,
 };
 use serde_json::Value;
 
@@ -55,12 +55,28 @@ pub enum Phase {
     Exited { code: Option<i32>, stderr: Vec<String> },
 }
 
+/// A session mode offered by the agent (e.g. "code", "ask").
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModeOption {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+}
+
+/// A slash command advertised by the agent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SlashCommand {
+    pub name: String,
+    pub description: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Pending {
     Initialize,
     Authenticate,
     NewSession,
     Prompt,
+    SetMode,
 }
 
 pub struct Client {
@@ -71,6 +87,9 @@ pub struct Client {
     pub transcript: Transcript,
     /// The agent accepts embedded resources in prompts (used in stage 5).
     pub embedded_context: bool,
+    pub modes: Vec<ModeOption>,
+    pub current_mode: Option<String>,
+    pub commands: Vec<SlashCommand>,
     session_id: Option<SessionId>,
     auth_methods: Vec<AuthChoice>,
     pending: HashMap<u64, Pending>,
@@ -101,6 +120,9 @@ impl Client {
             phase: Phase::Initializing,
             transcript: Transcript::default(),
             embedded_context: false,
+            modes: Vec::new(),
+            current_mode: None,
+            commands: Vec::new(),
             session_id: None,
             auth_methods: Vec::new(),
             pending: HashMap::new(),
@@ -205,8 +227,19 @@ impl Client {
         // The old turn's answer, when it comes, belongs to nobody.
         self.pending.retain(|_, pending| *pending != Pending::Prompt);
         self.transcript = Transcript::default();
+        self.modes.clear();
+        self.current_mode = None;
+        self.commands.clear();
         self.terminals.kill_all();
         self.request_session(now);
+    }
+
+    /// Switches the active session mode (`session/set_mode`).
+    pub fn set_mode(&mut self, mode_id: &str, now: Instant) {
+        let Some(session_id) = &self.session_id else { return };
+        self.current_mode = Some(mode_id.to_owned());
+        let request = SetSessionModeRequest::new(session_id.clone(), mode_id.to_owned());
+        self.send(Pending::SetMode, "session/set_mode", params(request), now);
     }
 
     /// Answers a pending permission card with one of its options. Does
@@ -346,10 +379,23 @@ impl Client {
             Pending::NewSession => match serde_json::from_value::<NewSessionResponse>(value) {
                 Ok(response) => {
                     self.session_id = Some(response.session_id);
+                    if let Some(modes) = response.modes {
+                        self.current_mode = Some(modes.current_mode_id.to_string());
+                        self.modes = modes
+                            .available_modes
+                            .into_iter()
+                            .map(|m| ModeOption {
+                                id: m.id.to_string(),
+                                name: m.name,
+                                description: m.description,
+                            })
+                            .collect();
+                    }
                     self.phase = Phase::Ready;
                 }
                 Err(error) => self.fail(format!("unreadable session/new answer: {error}")),
             },
+            Pending::SetMode => {}
             Pending::Prompt => {
                 // A request left open when the turn ended can no longer be
                 // granted.
@@ -431,7 +477,24 @@ impl Client {
             return;
         };
         if self.session_id.as_ref() == Some(&notification.session_id) {
-            self.transcript.apply(&notification.update);
+            match &notification.update {
+                SessionUpdate::AvailableCommandsUpdate(u) => {
+                    self.commands = u
+                        .available_commands
+                        .iter()
+                        .map(|c| SlashCommand {
+                            name: c.name.clone(),
+                            description: c.description.clone(),
+                        })
+                        .collect();
+                }
+                SessionUpdate::CurrentModeUpdate(u) => {
+                    self.current_mode = Some(u.current_mode_id.to_string());
+                }
+                update => {
+                    self.transcript.apply(update);
+                }
+            }
         }
     }
 
@@ -932,6 +995,44 @@ mod tests {
         client.poll(Instant::now() + SETUP_TIMEOUT + Duration::from_secs(1));
         let Phase::Failed(message) = &client.phase else { panic!("{:?}", client.phase) };
         assert!(message.contains("initialize"), "{message}");
+        assert!(!client.wants_repaint(Instant::now()));
+    }
+
+    #[test]
+    fn test_modes_and_available_commands_updates() {
+        let mut client = start(FakeOptions::default());
+        pump(&mut client, |c| c.phase == Phase::Ready);
+        let sid = client.session_id.as_ref().unwrap().clone();
+
+        client.on_notification(
+            "session/update",
+            serde_json::json!({
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": [
+                        { "name": "compact", "description": "Compact context" }
+                    ]
+                }
+            }),
+        );
+        assert_eq!(client.commands.len(), 1);
+        assert_eq!(client.commands[0].name, "compact");
+
+        client.on_notification(
+            "session/update",
+            serde_json::json!({
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "current_mode_update",
+                    "currentModeId": "architect"
+                }
+            }),
+        );
+        assert_eq!(client.current_mode.as_deref(), Some("architect"));
+
+        client.set_mode("code", Instant::now());
+        assert_eq!(client.current_mode.as_deref(), Some("code"));
         assert!(!client.wants_repaint(Instant::now()));
     }
 }

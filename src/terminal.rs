@@ -22,6 +22,27 @@ const SCROLLBACK: usize = 5000;
 /// Space between the panel edges and the text.
 const PADDING: f32 = 4.0;
 
+/// Shells found on `PATH` that the Console panel offers in its menu.
+pub fn available_shells() -> Vec<&'static str> {
+    available_shells_in(std::env::var_os("PATH").as_deref())
+}
+
+fn available_shells_in(path_env: Option<&std::ffi::OsStr>) -> Vec<&'static str> {
+    #[cfg(unix)]
+    const CANDIDATES: &[&str] = &["bash", "zsh", "fish", "sh"];
+    #[cfg(windows)]
+    const CANDIDATES: &[&str] = &["pwsh.exe", "powershell.exe", "cmd.exe"];
+    let Some(path_env) = path_env else {
+        return Vec::new();
+    };
+    let dirs: Vec<std::path::PathBuf> = std::env::split_paths(path_env).collect();
+    CANDIDATES
+        .iter()
+        .copied()
+        .filter(|name| dirs.iter().any(|dir| dir.join(name).is_file()))
+        .collect()
+}
+
 /// Id of the terminal widget, so the app can tell when it has focus.
 pub fn widget_id() -> egui::Id {
     egui::Id::unique("console_terminal")
@@ -90,6 +111,14 @@ impl Terminal {
     /// Starts the user's shell in `cwd`.
     pub fn spawn(ctx: &egui::Context, cwd: &Path) -> Result<Self, String> {
         Self::spawn_command(ctx, CommandBuilder::new_default_prog(), cwd)
+    }
+
+    /// Starts `shell` (or the user's default shell when `None`) in `cwd`.
+    pub fn spawn_shell(ctx: &egui::Context, cwd: &Path, shell: Option<&str>) -> Result<Self, String> {
+        match shell {
+            Some(program) => Self::spawn_command(ctx, CommandBuilder::new(program), cwd),
+            None => Self::spawn(ctx, cwd),
+        }
     }
 
     /// Starts `command` on its own pseudo-terminal. The tests of the
@@ -719,5 +748,22 @@ mod tests {
         assert!(rows > 1 && cols > 10, "{rows}x{cols}");
         assert!(cols as f32 * cell.x <= 400.0 && rows as f32 * cell.y <= 200.0);
         assert_eq!(lock(&terminal.parser).screen().size(), (rows, cols));
+    }
+
+    #[test]
+    fn test_available_shells_in_finds_existing_shells() {
+        let dir = std::env::temp_dir().join(format!("rred_shells_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        let names = ["bash", "zsh"];
+        #[cfg(windows)]
+        let names = ["pwsh.exe", "cmd.exe"];
+        for name in names {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+        assert_eq!(available_shells_in(Some(dir.as_os_str())), names);
+        assert!(available_shells_in(None).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

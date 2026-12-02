@@ -4,8 +4,9 @@
 //! UI never blocks on the agent.
 
 use std::collections::VecDeque;
+use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -236,7 +237,15 @@ impl AgentProcess {
         cwd: &Path,
         waker: Waker,
     ) -> io::Result<(Connection, AgentProcess)> {
-        let mut command = Command::new(program);
+        #[cfg(windows)]
+        let resolved = resolve_program_with(
+            program,
+            std::env::var_os("PATH").as_deref(),
+            std::env::var_os("PATHEXT").as_deref(),
+        );
+        #[cfg(not(windows))]
+        let resolved = PathBuf::from(program);
+        let mut command = Command::new(&resolved);
         command
             .args(args)
             .current_dir(cwd)
@@ -464,4 +473,63 @@ mod tests {
             Some(Incoming::Notification { method: "ok".to_owned(), params: json!({}) })
         );
     }
+
+    #[test]
+    fn test_resolve_program_with_finds_pathext_candidate() {
+        let dir = std::env::temp_dir().join(format!("rred_pathext_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cmd = dir.join("npx.cmd");
+        std::fs::write(&cmd, "").unwrap();
+
+        let found = resolve_program_with("npx", Some(dir.as_os_str()), Some(OsStr::new(".EXE;.CMD")));
+        assert_eq!(found, cmd);
+
+        // Already has an extension: returned as-is.
+        assert_eq!(
+            resolve_program_with("npx.cmd", Some(dir.as_os_str()), Some(OsStr::new(".EXE;.CMD"))),
+            PathBuf::from("npx.cmd")
+        );
+
+        // Missing from PATH: falls back to original name.
+        assert_eq!(
+            resolve_program_with("missing", Some(dir.as_os_str()), Some(OsStr::new(".EXE;.CMD"))),
+            PathBuf::from("missing")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Resolves a bare program name against `PATH` and `PATHEXT` (needed on
+/// Windows so `npx` finds `npx.cmd`).
+#[allow(dead_code)]
+fn resolve_program_with(
+    program: &str,
+    path_env: Option<&OsStr>,
+    pathext_env: Option<&OsStr>,
+) -> PathBuf {
+    let path = Path::new(program);
+    if path.extension().is_some() || path.components().count() > 1 {
+        return path.to_path_buf();
+    }
+    let Some(path_env) = path_env else {
+        return path.to_path_buf();
+    };
+    let pathext = pathext_env
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(".COM;.EXE;.BAT;.CMD");
+    let exts: Vec<&str> = pathext.split(';').filter(|e| !e.is_empty()).collect();
+    for dir in std::env::split_paths(path_env) {
+        for ext in &exts {
+            for suffix in [*ext, ext.to_ascii_lowercase().as_str()] {
+                let candidate = dir.join(format!("{program}{suffix}"));
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+    }
+    path.to_path_buf()
 }

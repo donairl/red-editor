@@ -113,6 +113,8 @@ pub const PASTE: KeyboardShortcut = cmd(Key::V);
 pub enum ShortcutAction {
     NewTab,
     NewWindow,
+    /// Create a new file (a menu and Command Palette entry; no key).
+    NewFile,
     CloseTab,
     OpenFile,
     OpenFolder,
@@ -215,6 +217,7 @@ impl ShortcutAction {
                 | OpenFolder
                 | SaveAs
                 | NewWindow
+                | NewFile
                 | Exit
                 | CommandPalette
                 | QuickOpen
@@ -276,7 +279,7 @@ impl ShortcutAction {
             ZoomReset => ZOOM_RESET,
             SplitEditor => SPLIT_EDITOR,
             OpenSettings => OPEN_SETTINGS,
-            SelectTheme(_) | FoldAll | UnfoldAll | DiffWithFile | AutoSave | NewAgentSession => {
+            SelectTheme(_) | FoldAll | UnfoldAll | DiffWithFile | AutoSave | NewAgentSession | NewFile => {
                 return None;
             }
         })

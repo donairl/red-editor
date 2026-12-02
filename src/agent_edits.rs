@@ -98,6 +98,23 @@ impl TextEditorApp {
         }
     }
 
+    /// Discards the agent's unsaved edits in `path`, restoring its saved text.
+    pub fn revert_agent_edit(&mut self, path: &Path) {
+        if let Some(index) = tab_index(&self.tabs, path) {
+            let tab = &mut self.tabs[index];
+            tab.text_content = tab.saved_content.clone();
+            tab.caret = tab.caret.min(tab.text_content.chars().count());
+        }
+        self.agent.edits.retain(|p| p != path);
+    }
+
+    /// Discards every unsaved agent edit.
+    pub fn revert_all_agent_edits(&mut self) {
+        for path in self.agent_unsaved_paths() {
+            self.revert_agent_edit(&path);
+        }
+    }
+
     /// Shows a file the agent wrote next to HEAD's copy; outside a
     /// repository, next to the file on disk (empty when it is new).
     pub fn diff_agent_edit(&mut self, ctx: &egui::Context, path: PathBuf) {
@@ -173,5 +190,22 @@ mod tests {
         let buffers = TabBuffers { tabs: &mut tabs };
         assert_eq!(buffers.text(&file).as_deref(), Some("typed\n"));
         assert_eq!(buffers.text(&root.join("other.txt")), None);
+    }
+
+    #[test]
+    fn test_revert_agent_edit_restores_saved_content() {
+        let root = temp_dir("revert_edit");
+        let file = root.join("a.txt");
+        std::fs::write(&file, "original\n").unwrap();
+        let mut app = TextEditorApp::default();
+        app.open_file_in_tab(file.clone());
+        TabBuffers { tabs: &mut app.tabs }.set_text(&file, "edited by agent\n").unwrap();
+        app.agent.edits.push(file.clone());
+        assert_eq!(app.agent_unsaved_paths(), vec![file.clone()]);
+
+        app.revert_agent_edit(&file);
+        assert_eq!(app.active_tab().text_content, "original\n");
+        assert!(!app.active_tab().is_dirty());
+        assert!(app.agent_unsaved_paths().is_empty());
     }
 }

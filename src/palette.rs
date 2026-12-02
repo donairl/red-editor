@@ -104,6 +104,7 @@ const fn command(key: &'static str, action: ShortcutAction) -> Command {
 pub const COMMANDS: &[Command] = &[
     command("file.new_tab", ShortcutAction::NewTab),
     command("file.new_window", ShortcutAction::NewWindow),
+    command("explorer.new_file", ShortcutAction::NewFile),
     command("file.close_tab", ShortcutAction::CloseTab),
     command("file.open_file", ShortcutAction::OpenFile),
     command("file.open_folder", ShortcutAction::OpenFolder),

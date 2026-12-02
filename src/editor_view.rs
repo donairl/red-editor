@@ -713,8 +713,76 @@ fn render_editor_inner(
         (output.response.response.clone(), folds)
     });
     let pos = ScrollPos::of(&output);
+    paint_overview_ruler(
+        ui.painter(),
+        output.inner_rect,
+        text,
+        bookmarks,
+        changes,
+        request.highlight,
+    );
     let (response, folds) = output.inner;
     (pos, response, folds)
+}
+
+/// Computes the 0-based `(line, color)` ticks for the scrollbar overview ruler.
+fn overview_ruler_ticks(
+    text: &str,
+    bookmarks: &Bookmarks,
+    changes: &LineMarks,
+    highlight: Option<find::Range>,
+) -> Vec<(usize, egui::Color32)> {
+    use crate::line_diff::Mark;
+    let total = gutter::line_count(text).max(1);
+    let mut ticks = Vec::new();
+    if !changes.is_empty() {
+        for line in 0..total {
+            if let Some(mark) = changes.get(line) {
+                let color = match mark {
+                    Mark::Added => egui::Color32::from_rgb(0x4e, 0xc9, 0x70),
+                    Mark::Modified => egui::Color32::from_rgb(0x37, 0x94, 0xff),
+                    Mark::DeletedAbove | Mark::DeletedBelow => {
+                        egui::Color32::from_rgb(0xf1, 0x4c, 0x4c)
+                    }
+                };
+                ticks.push((line, color));
+            }
+        }
+    }
+    for line in bookmarks.lines() {
+        ticks.push((line, egui::Color32::from_rgb(0x56, 0x9c, 0xd6)));
+    }
+    if let Some((start, _)) = highlight {
+        let line = text.chars().take(start).filter(|&c| c == '\n').count();
+        ticks.push((line, egui::Color32::from_rgb(0xea, 0x9d, 0x34)));
+    }
+    ticks
+}
+
+/// Paints bookmark, git-change and active find-match marks along the right edge
+/// of the editor viewport.
+fn paint_overview_ruler(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    text: &str,
+    bookmarks: &Bookmarks,
+    changes: &LineMarks,
+    highlight: Option<find::Range>,
+) {
+    let ticks = overview_ruler_ticks(text, bookmarks, changes, highlight);
+    if ticks.is_empty() || rect.height() <= 0.0 {
+        return;
+    }
+    let total = gutter::line_count(text).max(1) as f32;
+    let x = rect.right() - 5.0;
+    for (line, color) in ticks {
+        let y = rect.top() + ((line as f32 + 0.5) / total) * rect.height();
+        painter.rect_filled(
+            egui::Rect::from_min_size(egui::pos2(x, y - 1.0), egui::vec2(4.0, 2.0)),
+            egui::CornerRadius::ZERO,
+            color,
+        );
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -1460,5 +1528,16 @@ mod tests {
         // Go to Line puts the caret on line 2, inside the block.
         let folds = frame(Vec::new(), EditorRequest { goto: Some(6), ..Default::default() });
         assert_eq!(folds.reveal, Some(1));
+    }
+
+    #[test]
+    fn test_overview_ruler_ticks_collects_changes_bookmarks_and_highlight() {
+        let text = "a\nb\nc\nd\n";
+        let mut bookmarks = Bookmarks::default();
+        bookmarks.toggle(1, text);
+        let changes = crate::line_diff::marks("a\nb\nc\nd\n", "a\nx\nc\nd\n");
+        let ticks = overview_ruler_ticks(text, &bookmarks, &changes, Some((4, 5)));
+        assert!(ticks.iter().any(|&(line, _)| line == 1));
+        assert!(ticks.iter().any(|&(line, _)| line == 2));
     }
 }
