@@ -164,9 +164,10 @@ pub fn draw_tool_call(
     let open = call.status == ToolCallStatus::Pending
         && call.content.iter().any(|c| matches!(c, ToolContent::Diff { .. }));
     egui::Frame::new()
+        .fill(ui.visuals().faint_bg_color.gamma_multiply(0.55))
         .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-        .corner_radius(4)
-        .inner_margin(6)
+        .corner_radius(6)
+        .inner_margin(8)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
@@ -335,9 +336,10 @@ pub fn draw_permission(ui: &mut egui::Ui, i18n: &I18n, card: &PermissionCard) ->
     let mut action = None;
     let theme = theme::active(ui.ctx());
     egui::Frame::new()
+        .fill(WARNING.gamma_multiply(0.08))
         .stroke(egui::Stroke::new(1.0, WARNING))
-        .corner_radius(4)
-        .inner_margin(6)
+        .corner_radius(6)
+        .inner_margin(8)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             let title = if card.title.is_empty() { &card.tool_call_id } else { &card.title };
@@ -378,19 +380,28 @@ pub fn draw_plan(ui: &mut egui::Ui, i18n: &I18n, plan: &[PlanItem]) {
     }
     let done = plan.iter().filter(|p| p.status == PlanEntryStatus::Completed).count();
     let title = i18n.tf("agent.plan", &[("done", &done.to_string()), ("total", &plan.len().to_string())]);
-    egui::CollapsingHeader::new(title).id_salt("agent_plan").default_open(true).show(ui, |ui| {
-        for item in plan {
-            let (mark, text) = match item.status {
-                PlanEntryStatus::Completed => ("☑", egui::RichText::new(&item.content).weak().strikethrough()),
-                PlanEntryStatus::InProgress => ("◐", egui::RichText::new(&item.content).strong()),
-                _ => ("☐", egui::RichText::new(&item.content)),
-            };
-            ui.horizontal_wrapped(|ui| {
-                ui.label(mark);
-                ui.label(text);
+    egui::Frame::new()
+        .fill(ui.visuals().faint_bg_color)
+        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+        .corner_radius(6)
+        .inner_margin(8)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::CollapsingHeader::new(title).id_salt("agent_plan").default_open(true).show(ui, |ui| {
+                for item in plan {
+                    let (mark, text) = match item.status {
+                        PlanEntryStatus::Completed => ("☑", egui::RichText::new(&item.content).weak().strikethrough()),
+                        PlanEntryStatus::InProgress => ("◐", egui::RichText::new(&item.content).strong()),
+                        _ => ("☐", egui::RichText::new(&item.content)),
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(mark);
+                        ui.label(text);
+                    });
+                }
             });
-        }
-    });
+        });
+    ui.add_space(4.0);
 }
 
 #[cfg(test)]

@@ -327,20 +327,39 @@ impl TextEditorApp {
                         }
                         StartError::Io(error) => i18n.tf("agent.start_failed", &[("error", error)]),
                     };
-                    ui.label(message);
-                    ui.horizontal(|ui| {
-                        if matches!(error, StartError::NoFolder) {
-                            clicks.open_folder = ui.button(i18n.t("agent.open_folder")).clicked();
-                        } else {
-                            clicks.open_settings = ui.button(i18n.t("agent.open_settings")).clicked();
-                        }
-                        clicks.restart |= ui.button(i18n.t("agent.restart")).clicked();
-                    });
+                    ui.add_space(4.0);
+                    egui::Frame::new()
+                        .fill(ui.visuals().faint_bg_color)
+                        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                        .corner_radius(6)
+                        .inner_margin(10)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(egui::Label::new(message).wrap());
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if matches!(error, StartError::NoFolder) {
+                                    clicks.open_folder = ui.button(i18n.t("agent.open_folder")).clicked();
+                                } else {
+                                    clicks.open_settings = ui.button(i18n.t("agent.open_settings")).clicked();
+                                }
+                                clicks.restart |= ui.button(i18n.t("agent.restart")).clicked();
+                            });
+                        });
                     return;
                 }
                 // Restored open from the last run: nothing started yet.
                 let Some(client) = client else {
-                    clicks.restart |= ui.button(i18n.t("agent.restart")).clicked();
+                    ui.add_space(4.0);
+                    egui::Frame::new()
+                        .fill(ui.visuals().faint_bg_color)
+                        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                        .corner_radius(6)
+                        .inner_margin(10)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            clicks.restart |= ui.button(i18n.t("agent.restart")).clicked();
+                        });
                     return;
                 };
 
@@ -348,115 +367,150 @@ impl TextEditorApp {
                 // what is left above it.
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                     let has_content = !input.trim().is_empty() || !chips.is_empty();
-                    ui.horizontal(|ui| {
-                        clicks.open_picker |= ui
-                            .small_button("@")
-                            .on_hover_text(i18n.t("agent.attach_file"))
-                            .clicked();
-                        if !client.commands.is_empty() {
-                            ui.menu_button("/", |ui| {
-                                for cmd in &client.commands {
-                                    let row = ui
-                                        .button(format!("/{}", cmd.name))
-                                        .on_hover_text(&cmd.description);
-                                    if row.clicked() {
-                                        clicks.insert_command = Some(cmd.name.clone());
-                                        ui.close();
-                                    }
-                                }
-                            });
-                        }
-                        if !client.modes.is_empty() {
-                            let current_id = client.current_mode.as_deref().unwrap_or("");
-                            let current_name = client
-                                .modes
-                                .iter()
-                                .find(|m| m.id == current_id)
-                                .map_or(current_id, |m| m.name.as_str());
-                            egui::ComboBox::from_id_salt("agent_mode")
-                                .selected_text(current_name)
-                                .show_ui(ui, |ui| {
-                                    for mode in &client.modes {
-                                        let selected = mode.id == current_id;
-                                        let mut resp = ui.selectable_label(selected, &mode.name);
-                                        if let Some(desc) = &mode.description {
-                                            resp = resp.on_hover_text(desc);
-                                        }
-                                        if resp.clicked() && !selected {
-                                            clicks.set_mode = Some(mode.id.clone());
-                                        }
-                                    }
-                                });
-                        }
-                        if client.phase == Phase::Prompting {
-                            clicks.stop = ui.button(i18n.t("agent.stop")).clicked();
-                        } else {
-                            let can_send = client.phase == Phase::Ready && has_content;
-                            clicks.send |= ui
-                                .add_enabled(can_send, egui::Button::new(i18n.t("agent.send")))
-                                .clicked();
-                        }
-                    });
-                    // Enter sends, Shift+Enter is a newline: take the plain
-                    // Enter out of the input before the text box sees it.
                     let focused = ui.memory(|m| m.has_focus(input_id()));
-                    if focused && client.phase == Phase::Ready && has_content {
-                        clicks.send |= ui.input_mut(|i| {
-                            let before = i.events.len();
-                            i.events.retain(|event| {
-                                !matches!(event, egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. }
-                                    if !modifiers.shift)
-                            });
-                            i.events.len() != before
-                        });
-                    }
-                    if focused && !input.contains('\n') {
-                        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
-                            clicks.history_step = Some(true);
-                        } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
-                            clicks.history_step = Some(false);
-                        }
-                    }
-                    let response = ui.add(
-                        egui::TextEdit::multiline(input)
-                            .id(input_id())
-                            .hint_text(i18n.t("agent.placeholder"))
-                            .desired_rows(3)
-                            .desired_width(f32::INFINITY),
-                    );
-                    // Typing `@` (at the start or after a space) opens the
-                    // picker instead.
-                    if response.changed() && take_trailing_at(input) {
-                        clicks.open_picker = true;
-                    }
-                    if !chips.is_empty() {
-                        ui.horizontal_wrapped(|ui| {
-                            for (i, chip) in chips.iter().enumerate() {
-                                egui::Frame::new()
-                                    .fill(ui.visuals().faint_bg_color)
-                                    .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                                    .corner_radius(8)
-                                    .inner_margin(egui::Margin::symmetric(6, 1))
-                                    .show(ui, |ui| {
-                                        ui.label(chip.label()).on_hover_text(chip.path.display().to_string());
-                                        if ui
-                                            .small_button("✕")
-                                            .on_hover_text(i18n.t("agent.remove_context"))
-                                            .clicked()
-                                        {
-                                            clicks.remove_chip = Some(i);
+                    let border_stroke = if focused {
+                        egui::Stroke::new(1.0, crate::theme::active(ui.ctx()).sidebar.accent)
+                    } else {
+                        ui.visuals().widgets.noninteractive.bg_stroke
+                    };
+                    egui::Frame::new()
+                        .fill(ui.visuals().extreme_bg_color)
+                        .stroke(border_stroke)
+                        .corner_radius(8)
+                        .inner_margin(8)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                if !chips.is_empty() {
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (i, chip) in chips.iter().enumerate() {
+                                            egui::Frame::new()
+                                                .fill(ui.visuals().faint_bg_color)
+                                                .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                                                .corner_radius(10)
+                                                .inner_margin(egui::Margin::symmetric(6, 2))
+                                                .show(ui, |ui| {
+                                                    ui.label(chip.label())
+                                                        .on_hover_text(chip.path.display().to_string());
+                                                    if ui
+                                                        .small_button("✕")
+                                                        .on_hover_text(i18n.t("agent.remove_context"))
+                                                        .clicked()
+                                                    {
+                                                        clicks.remove_chip = Some(i);
+                                                    }
+                                                });
                                         }
                                     });
-                            }
+                                    ui.add_space(4.0);
+                                }
+                                // Enter sends, Shift+Enter is a newline: take the plain
+                                // Enter out of the input before the text box sees it.
+                                if focused && client.phase == Phase::Ready && has_content {
+                                    clicks.send |= ui.input_mut(|i| {
+                                        let before = i.events.len();
+                                        i.events.retain(|event| {
+                                            !matches!(event, egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. }
+                                                if !modifiers.shift)
+                                        });
+                                        i.events.len() != before
+                                    });
+                                }
+                                if focused && !input.contains('\n') {
+                                    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
+                                        clicks.history_step = Some(true);
+                                    } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
+                                        clicks.history_step = Some(false);
+                                    }
+                                }
+                                let response = ui.add(
+                                    egui::TextEdit::multiline(input)
+                                        .id(input_id())
+                                        .frame(egui::Frame::NONE)
+                                        .hint_text(i18n.t("agent.placeholder"))
+                                        .desired_rows(3)
+                                        .desired_width(f32::INFINITY),
+                                );
+                                // Typing `@` (at the start or after a space) opens the
+                                // picker instead.
+                                if response.changed() && take_trailing_at(input) {
+                                    clicks.open_picker = true;
+                                }
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    clicks.open_picker |= ui
+                                        .small_button("@")
+                                        .on_hover_text(i18n.t("agent.attach_file"))
+                                        .clicked();
+                                    if !client.commands.is_empty() {
+                                        ui.menu_button("/", |ui| {
+                                            for cmd in &client.commands {
+                                                let row = ui
+                                                    .button(format!("/{}", cmd.name))
+                                                    .on_hover_text(&cmd.description);
+                                                if row.clicked() {
+                                                    clicks.insert_command = Some(cmd.name.clone());
+                                                    ui.close();
+                                                }
+                                            }
+                                        });
+                                    }
+                                    if !client.modes.is_empty() {
+                                        let current_id = client.current_mode.as_deref().unwrap_or("");
+                                        let current_name = client
+                                            .modes
+                                            .iter()
+                                            .find(|m| m.id == current_id)
+                                            .map_or(current_id, |m| m.name.as_str());
+                                        egui::ComboBox::from_id_salt("agent_mode")
+                                            .selected_text(current_name)
+                                            .show_ui(ui, |ui| {
+                                                for mode in &client.modes {
+                                                    let selected = mode.id == current_id;
+                                                    let mut resp = ui.selectable_label(selected, &mode.name);
+                                                    if let Some(desc) = &mode.description {
+                                                        resp = resp.on_hover_text(desc);
+                                                    }
+                                                    if resp.clicked() && !selected {
+                                                        clicks.set_mode = Some(mode.id.clone());
+                                                    }
+                                                }
+                                            });
+                                    }
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if client.phase == Phase::Prompting {
+                                            let stop_btn = egui::Button::new(
+                                                egui::RichText::new(i18n.t("agent.stop"))
+                                                    .color(ui.visuals().error_fg_color),
+                                            )
+                                            .corner_radius(6);
+                                            clicks.stop = ui.add(stop_btn).clicked();
+                                        } else {
+                                            let can_send = client.phase == Phase::Ready && has_content;
+                                            let send_btn = if can_send {
+                                                egui::Button::new(
+                                                    egui::RichText::new(i18n.t("agent.send"))
+                                                        .strong()
+                                                        .color(ui.visuals().strong_text_color()),
+                                                )
+                                                .fill(ui.visuals().selection.bg_fill)
+                                                .corner_radius(6)
+                                            } else {
+                                                egui::Button::new(i18n.t("agent.send")).corner_radius(6)
+                                            };
+                                            clicks.send |= ui.add_enabled(can_send, send_btn).clicked();
+                                        }
+                                    });
+                                });
+                            });
                         });
-                    }
                     if let Some(key) = note {
                         ui.colored_label(ui.visuals().warn_fg_color, i18n.t(key));
                     }
                     if let Some(picker) = picker {
                         draw_picker(ui, i18n, picker, &picker_items, indexing, &mut clicks);
                     }
-                    ui.separator();
+                    ui.add_space(4.0);
 
                     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                         agent_cards::draw_plan(ui, i18n, &client.transcript.plan);
@@ -735,8 +789,9 @@ fn draw_entry(
         Entry::User(text) => {
             egui::Frame::new()
                 .fill(ui.visuals().faint_bg_color)
-                .corner_radius(4)
-                .inner_margin(6)
+                .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                .corner_radius(8)
+                .inner_margin(egui::Margin::symmetric(10, 8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.add(egui::Label::new(text).selectable(true).wrap());
@@ -754,20 +809,50 @@ fn draw_entry(
             return action;
         }
         Entry::AgentText(text) => {
-            CommonMarkViewer::new().show(ui, markdown, text);
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(2, 2))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    CommonMarkViewer::new().show(ui, markdown, text);
+                });
         }
         Entry::Thought(text) => {
-            egui::CollapsingHeader::new(i18n.t("agent.thought"))
-                .default_open(false)
+            egui::Frame::new()
+                .fill(ui.visuals().faint_bg_color.gamma_multiply(0.5))
+                .corner_radius(6)
+                .inner_margin(egui::Margin::symmetric(8, 6))
                 .show(ui, |ui| {
-                    ui.add(egui::Label::new(egui::RichText::new(text).weak()).wrap());
+                    ui.set_width(ui.available_width());
+                    egui::CollapsingHeader::new(egui::RichText::new(i18n.t("agent.thought")).weak())
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.add(egui::Label::new(egui::RichText::new(text).weak()).wrap());
+                        });
                 });
         }
         Entry::Notice(Notice::Error(message)) => {
-            ui.colored_label(ui.visuals().error_fg_color, i18n.tf("agent.failed", &[("error", message)]));
+            egui::Frame::new()
+                .fill(ui.visuals().error_fg_color.gamma_multiply(0.1))
+                .stroke(egui::Stroke::new(1.0, ui.visuals().error_fg_color))
+                .corner_radius(6)
+                .inner_margin(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        i18n.tf("agent.failed", &[("error", message)]),
+                    );
+                });
         }
         Entry::TurnEnd(reason) => {
-            ui.label(egui::RichText::new(i18n.tf("agent.turn_end", &[("reason", reason)])).weak().small());
+            ui.horizontal(|ui| {
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(i18n.tf("agent.turn_end", &[("reason", reason)]))
+                        .weak()
+                        .small(),
+                );
+            });
         }
         Entry::ToolCall(call) => return agent_cards::draw_tool_call(ui, i18n, markdown, call, unsaved, terminals),
         Entry::Permission(card) => return agent_cards::draw_permission(ui, i18n, card),
@@ -790,29 +875,66 @@ fn draw_phase(ui: &mut egui::Ui, i18n: &I18n, phase: &Phase, clicks: &mut Clicks
             });
         }
         Phase::NeedsAuth(choices) => {
-            ui.label(i18n.t("agent.sign_in"));
-            for choice in choices {
-                let mut button = ui.button(&choice.name);
-                if let Some(description) = &choice.description {
-                    button = button.on_hover_text(description);
-                }
-                if button.clicked() {
-                    clicks.sign_in = Some(choice.id.clone());
-                }
-            }
+            egui::Frame::new()
+                .fill(ui.visuals().faint_bg_color)
+                .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                .corner_radius(6)
+                .inner_margin(10)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(i18n.t("agent.sign_in"));
+                    ui.add_space(6.0);
+                    for choice in choices {
+                        let mut button = ui.button(&choice.name);
+                        if let Some(description) = &choice.description {
+                            button = button.on_hover_text(description);
+                        }
+                        if button.clicked() {
+                            clicks.sign_in = Some(choice.id.clone());
+                        }
+                    }
+                });
         }
         Phase::Ready => {}
         Phase::Failed(message) => {
-            ui.colored_label(ui.visuals().error_fg_color, i18n.tf("agent.failed", &[("error", message)]));
-            clicks.restart |= ui.button(i18n.t("agent.restart")).clicked();
+            egui::Frame::new()
+                .fill(ui.visuals().error_fg_color.gamma_multiply(0.1))
+                .stroke(egui::Stroke::new(1.0, ui.visuals().error_fg_color))
+                .corner_radius(6)
+                .inner_margin(10)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        i18n.tf("agent.failed", &[("error", message)]),
+                    );
+                    ui.add_space(6.0);
+                    clicks.restart |= ui.button(i18n.t("agent.restart")).clicked();
+                });
         }
         Phase::Exited { code, stderr } => {
             let code = code.map_or_else(|| "?".to_owned(), |c| c.to_string());
-            ui.colored_label(ui.visuals().error_fg_color, i18n.tf("agent.exited", &[("code", &code)]));
-            if !stderr.is_empty() {
-                ui.add(egui::Label::new(egui::RichText::new(stderr.join("\n")).monospace().small()).wrap());
-            }
-            clicks.restart |= ui.button(i18n.t("agent.restart")).clicked();
+            egui::Frame::new()
+                .fill(ui.visuals().error_fg_color.gamma_multiply(0.1))
+                .stroke(egui::Stroke::new(1.0, ui.visuals().error_fg_color))
+                .corner_radius(6)
+                .inner_margin(10)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        i18n.tf("agent.exited", &[("code", &code)]),
+                    );
+                    if !stderr.is_empty() {
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(stderr.join("\n")).monospace().small())
+                                .wrap(),
+                        );
+                    }
+                    ui.add_space(6.0);
+                    clicks.restart |= ui.button(i18n.t("agent.restart")).clicked();
+                });
         }
     }
 }
@@ -965,5 +1087,36 @@ mod tests {
             app.agent.start_error,
             Some(StartError::NotFound("missing_acp_binary_for_test".to_owned()))
         );
+    }
+
+    #[test]
+    fn test_send_button_is_right_aligned_in_composer() {
+        use crate::acp::fake_agent::{self, FakeOptions};
+        use crate::app::test_support::*;
+        let ctx = egui::Context::default();
+        let mut app = TextEditorApp::default();
+        assert!(app.i18n.select("en"));
+        let root = folder("send_align");
+        app.agent.client = Some(Client::new(
+            fake_agent::connect(FakeOptions::default()),
+            None,
+            root.clone(),
+            Instant::now(),
+        ));
+        let mut shapes = Vec::new();
+        for _ in 0..2 {
+            shapes = run_frame_with_events(&ctx, Vec::new(), |ui| app.show_agent_panel(ui));
+        }
+        let (at_btn, _) = painted_text(&shapes, "@").expect("composer lacks @ button");
+        let (send_btn, _) = painted_text(&shapes, "Send").expect("composer lacks Send button");
+        assert!(
+            (at_btn.center().y - send_btn.center().y).abs() < 2.0,
+            "@ and Send should be on the same row"
+        );
+        assert!(
+            send_btn.min.x - at_btn.max.x > 150.0,
+            "Send button should be right-aligned away from @"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }
