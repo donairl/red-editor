@@ -400,5 +400,7 @@
   "agent.pick_file": "Buscar archivos para adjuntar…",
   "agent.no_files": "No hay archivos coincidentes",
   "agent.context_unsaved": "Guarda el archivo primero: el agente necesita una ruta a la que referirse.",
-  "agent.context_too_large": "La selección es demasiado grande para adjuntarla (más de 256 KB)."
+  "agent.context_too_large": "La selección es demasiado grande para adjuntarla (más de 256 KB).",
+  "problems.title": "Problemas",
+  "problems.empty": "No se han detectado problemas en el espacio de trabajo."
 }

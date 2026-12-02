@@ -52,6 +52,24 @@ impl TextEditorApp {
                 ui.label(egui::RichText::new(label).small().weak());
             }
 
+            let (errors, warnings) = self.lsp.counts();
+            if errors > 0 || warnings > 0 || self.show_problems {
+                ui.separator();
+                let text = format!("✕ {errors}  ⚠ {warnings}");
+                let color = if errors > 0 {
+                    egui::Color32::from_rgb(0xf1, 0x4c, 0x4c)
+                } else if warnings > 0 {
+                    egui::Color32::from_rgb(0xcc, 0x99, 0x00)
+                } else {
+                    ui.visuals().weak_text_color()
+                };
+                let badge = egui::Button::new(egui::RichText::new(text).small().color(color))
+                    .selected(self.show_problems);
+                if ui.add(badge).on_hover_text(self.i18n.t("problems.title")).clicked() {
+                    self.show_problems = !self.show_problems;
+                }
+            }
+
             if self.status_position.is_some() || self.status_bookmarks > 0 {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some((line, col)) = self.status_position {

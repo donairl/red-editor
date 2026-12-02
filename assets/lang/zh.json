@@ -400,5 +400,7 @@
   "agent.pick_file": "搜索要附加的文件…",
   "agent.no_files": "没有匹配的文件",
   "agent.context_unsaved": "请先保存文件：智能体需要路径来引用它。",
-  "agent.context_too_large": "所选内容过大，无法附加（超过 256 KB）。"
+  "agent.context_too_large": "所选内容过大，无法附加（超过 256 KB）。",
+  "problems.title": "问题",
+  "problems.empty": "工作区中未检测到问题。"
 }

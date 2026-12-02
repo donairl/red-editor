@@ -400,5 +400,7 @@
   "agent.pick_file": "Dateien zum Anhängen suchen…",
   "agent.no_files": "Keine passenden Dateien",
   "agent.context_unsaved": "Speichere die Datei zuerst: Der Agent braucht einen Pfad, auf den er verweisen kann.",
-  "agent.context_too_large": "Die Auswahl ist zu groß zum Anhängen (über 256 KB)."
+  "agent.context_too_large": "Die Auswahl ist zu groß zum Anhängen (über 256 KB).",
+  "problems.title": "Probleme",
+  "problems.empty": "Keine Probleme im Arbeitsbereich erkannt."
 }

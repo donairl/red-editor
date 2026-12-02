@@ -400,5 +400,7 @@
   "agent.pick_file": "Search files to attach…",
   "agent.no_files": "No matching files",
   "agent.context_unsaved": "Save the file first: the agent needs a path to refer to.",
-  "agent.context_too_large": "The selection is too large to attach (over 256 KB)."
+  "agent.context_too_large": "The selection is too large to attach (over 256 KB).",
+  "problems.title": "Problems",
+  "problems.empty": "No problems have been detected in the workspace."
 }

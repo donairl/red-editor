@@ -107,7 +107,7 @@ pub(crate) fn render_editor(
 }
 
 /// What the user did to the folds and gutter in a frame, for the app to apply.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct FoldOutput {
     /// Fold or unfold the block with this header (0-based line): its
     /// chevron or its `⋯` marker was clicked.
@@ -117,6 +117,8 @@ pub(crate) struct FoldOutput {
     pub reveal: Option<usize>,
     /// Gutter change marker was clicked for 1-based line.
     pub clicked_change: Option<usize>,
+    /// Character index and pointer position while hovering over the text.
+    pub hovered_char: Option<(usize, egui::Pos2)>,
 }
 
 /// Keeps the caret of editor `id` out of the `hidden` ranges: one that
@@ -392,6 +394,8 @@ fn render_editor_inner(
         Some(offset) => scroll_area.vertical_scroll_offset(offset),
         None => scroll_area,
     };
+    let overview_diags = request.diagnostics.clone();
+    let overview_highlight = request.highlight;
     let output = scroll_area.show(ui, |ui| {
         let font_id = egui::TextStyle::Monospace.resolve(ui.style());
         let gutter_width =
@@ -707,8 +711,50 @@ fn render_editor_inner(
                 }
             }
         }
+        if !request.diagnostics.is_empty() {
+            let len = text.chars().count();
+            let pointer = ui.input(|i| i.pointer.hover_pos());
+            let mut hovered_msgs: Vec<&str> = Vec::new();
+            for diag in &request.diagnostics {
+                let a = crate::lsp::pos_to_char(text, diag.start_line, diag.start_col).min(len);
+                let mut b = crate::lsp::pos_to_char(text, diag.end_line, diag.end_col).min(len);
+                if b <= a {
+                    b = (a + 1).min(len);
+                }
+                if let Some(rect) = span((a, b)) {
+                    let color = diagnostic_color(diag.severity);
+                    paint_squiggle(ui.painter(), rect, color);
+                    if pointer.is_some_and(|p| rect.expand(2.0).contains(p)) && !diag.message.is_empty() {
+                        hovered_msgs.push(&diag.message);
+                    }
+                }
+            }
+            if !hovered_msgs.is_empty() {
+                egui::Tooltip::always_open(
+                    ui.ctx().clone(),
+                    ui.layer_id(),
+                    egui::Id::unique("lsp_diag_tooltip"),
+                    egui::PopupAnchor::Pointer,
+                )
+                .show(|ui| {
+                    for msg in hovered_msgs {
+                        ui.label(msg);
+                    }
+                });
+            }
+        }
         if let Some(rect) = request.reveal.and_then(span) {
             ui.scroll_to_rect(rect, None);
+        }
+        if output.response.hovered()
+            && let Some(pointer) = ui.input(|i| i.pointer.hover_pos())
+        {
+            let idx = output
+                .galley
+                .cursor_from_pos(pointer - output.galley_pos)
+                .index
+                .0;
+            folds.hovered_char = Some((idx, pointer));
         }
         (output.response.response.clone(), folds)
     });
@@ -719,10 +765,38 @@ fn render_editor_inner(
         text,
         bookmarks,
         changes,
-        request.highlight,
+        overview_highlight,
+        &overview_diags,
     );
     let (response, folds) = output.inner;
     (pos, response, folds)
+}
+
+fn diagnostic_color(severity: crate::lsp::Severity) -> egui::Color32 {
+    use crate::lsp::Severity;
+    match severity {
+        Severity::Error => egui::Color32::from_rgb(0xf1, 0x4c, 0x4c),
+        Severity::Warning => egui::Color32::from_rgb(0xcc, 0x99, 0x00),
+        Severity::Information | Severity::Hint => egui::Color32::from_rgb(0x37, 0x94, 0xff),
+    }
+}
+
+fn paint_squiggle(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let y = rect.bottom() - 1.5;
+    let step = 3.0_f32;
+    let amp = 1.5_f32;
+    let mut points = Vec::new();
+    let mut x = rect.left();
+    let mut up = true;
+    while x < rect.right() {
+        points.push(egui::pos2(x, if up { y - amp } else { y + amp }));
+        x += step;
+        up = !up;
+    }
+    points.push(egui::pos2(rect.right(), if up { y - amp } else { y + amp }));
+    if points.len() >= 2 {
+        painter.add(egui::Shape::line(points, egui::Stroke::new(1.0, color)));
+    }
 }
 
 /// Computes the 0-based `(line, color)` ticks for the scrollbar overview ruler.
@@ -731,6 +805,7 @@ fn overview_ruler_ticks(
     bookmarks: &Bookmarks,
     changes: &LineMarks,
     highlight: Option<find::Range>,
+    diagnostics: &[crate::lsp::Diagnostic],
 ) -> Vec<(usize, egui::Color32)> {
     use crate::line_diff::Mark;
     let total = gutter::line_count(text).max(1);
@@ -756,11 +831,14 @@ fn overview_ruler_ticks(
         let line = text.chars().take(start).filter(|&c| c == '\n').count();
         ticks.push((line, egui::Color32::from_rgb(0xea, 0x9d, 0x34)));
     }
+    for diag in diagnostics {
+        ticks.push((diag.start_line as usize, diagnostic_color(diag.severity)));
+    }
     ticks
 }
 
-/// Paints bookmark, git-change and active find-match marks along the right edge
-/// of the editor viewport.
+/// Paints bookmark, git-change, diagnostic and active find-match marks along
+/// the right edge of the editor viewport.
 fn paint_overview_ruler(
     painter: &egui::Painter,
     rect: egui::Rect,
@@ -768,8 +846,9 @@ fn paint_overview_ruler(
     bookmarks: &Bookmarks,
     changes: &LineMarks,
     highlight: Option<find::Range>,
+    diagnostics: &[crate::lsp::Diagnostic],
 ) {
-    let ticks = overview_ruler_ticks(text, bookmarks, changes, highlight);
+    let ticks = overview_ruler_ticks(text, bookmarks, changes, highlight, diagnostics);
     if ticks.is_empty() || rect.height() <= 0.0 {
         return;
     }
@@ -1536,7 +1615,7 @@ mod tests {
         let mut bookmarks = Bookmarks::default();
         bookmarks.toggle(1, text);
         let changes = crate::line_diff::marks("a\nb\nc\nd\n", "a\nx\nc\nd\n");
-        let ticks = overview_ruler_ticks(text, &bookmarks, &changes, Some((4, 5)));
+        let ticks = overview_ruler_ticks(text, &bookmarks, &changes, Some((4, 5)), &[]);
         assert!(ticks.iter().any(|&(line, _)| line == 1));
         assert!(ticks.iter().any(|&(line, _)| line == 2));
     }

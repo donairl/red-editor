@@ -428,6 +428,14 @@ pub struct TextEditorApp {
     /// editor ran, with its output.
     pub show_git_log: bool,
     pub git_log: GitLogPanel,
+    /// Show the Problems panel below the editor (LSP diagnostics).
+    pub show_problems: bool,
+    /// Minimal LSP client manager (diagnostics, definition, hover).
+    pub lsp: crate::lsp::LspManager,
+    pub(crate) pending_lsp_def: Option<(u64, String, Language, usize)>,
+    pub(crate) pending_lsp_hover: Option<(u64, egui::Pos2)>,
+    pub(crate) last_hover_target: Option<(PathBuf, usize)>,
+    pub(crate) lsp_hover_text: Option<(egui::Pos2, String)>,
     /// The Command Palette / Quick Open popup.
     pub palette: Palette,
     /// Recently opened files and folders, for File > Open Recent.
@@ -505,6 +513,8 @@ pub struct EditorRequest {
     /// Line ranges `(header, last)` of the foldable blocks, for the
     /// gutter's chevrons. Empty while folding is off. Set every frame.
     pub foldable: Vec<(usize, usize)>,
+    /// LSP diagnostics for the active document.
+    pub diagnostics: Vec<crate::lsp::Diagnostic>,
 }
 
 impl Default for TextEditorApp {
@@ -558,6 +568,12 @@ impl Default for TextEditorApp {
             agent_settings: AgentSettings::default(),
             show_git_log: false,
             git_log: GitLogPanel::default(),
+            show_problems: false,
+            lsp: crate::lsp::LspManager::default(),
+            pending_lsp_def: None,
+            pending_lsp_hover: None,
+            last_hover_target: None,
+            lsp_hover_text: None,
             palette: Palette::default(),
             history: History::default(),
             theme: ThemeId::System,
@@ -1224,6 +1240,27 @@ impl TextEditorApp {
     pub fn goto_definition(&mut self, ctx: &egui::Context, at: Option<usize>) {
         let Some((name, at)) = self.navigation_word(ctx, at) else { return };
         let language = self.effective_language();
+        if let (Some(path), Some(root)) = (
+            self.active_tab().current_path.clone(),
+            self.lsp_root(),
+        ) {
+            let (line, col) = crate::lsp::char_to_pos(&self.active_tab().text_content, at);
+            let waker = Self::lsp_waker(ctx);
+            if let Some(id) = self.lsp.request_definition(&path, language, &root, line, col, &waker) {
+                self.pending_lsp_def = Some((id, name, language, at));
+                return;
+            }
+        }
+        self.goto_definition_local_or_search(ctx, name, language, at);
+    }
+
+    fn goto_definition_local_or_search(
+        &mut self,
+        ctx: &egui::Context,
+        name: String,
+        language: Language,
+        at: usize,
+    ) {
         let text = &self.active_tab().text_content;
         let here = find::line_col(text, at).0;
         let local = symbols::symbols(text, language)
@@ -1241,6 +1278,61 @@ impl TextEditorApp {
             None => {
                 let message = self.i18n.tf("symbol.no_definition", &[("name", &name)]);
                 self.status_message = Some((message, true));
+            }
+        }
+    }
+
+    fn lsp_root(&self) -> Option<PathBuf> {
+        self.explorer
+            .as_ref()
+            .map(|e| e.root().to_path_buf())
+            .or_else(|| {
+                self.active_tab()
+                    .current_path
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .filter(|p| p.is_dir())
+                    .map(Path::to_path_buf)
+            })
+    }
+
+    fn lsp_waker(ctx: &egui::Context) -> crate::lsp::Waker {
+        let repaint = ctx.clone();
+        std::sync::Arc::new(move || repaint.request_repaint())
+    }
+
+    fn poll_lsp(&mut self, ctx: &egui::Context) {
+        if !self.show_welcome
+            && let (Some(path), Some(root)) =
+                (self.active_tab().current_path.clone(), self.lsp_root())
+        {
+            let lang = self.tabs[self.active_tab_index].effective_language();
+            let text = &self.tabs[self.active_tab_index].text_content;
+            let waker = Self::lsp_waker(ctx);
+            self.lsp.sync_document(&path, lang, &root, text, &waker);
+        }
+        for event in self.lsp.poll() {
+            match event {
+                crate::lsp::LspEvent::DiagnosticsUpdated => {}
+                crate::lsp::LspEvent::Definition { id, locations } => {
+                    if let Some((pending_id, name, language, at)) = self.pending_lsp_def.take()
+                        && pending_id == id
+                    {
+                        if let Some(loc) = locations.into_iter().next() {
+                            self.open_lsp_location(loc.path, loc.line, loc.col);
+                        } else {
+                            self.goto_definition_local_or_search(ctx, name, language, at);
+                        }
+                    }
+                }
+                crate::lsp::LspEvent::Hover { id, text } => {
+                    if let Some((pending_id, pos)) = self.pending_lsp_hover
+                        && pending_id == id
+                    {
+                        self.pending_lsp_hover = None;
+                        self.lsp_hover_text = text.map(|t| (pos, t));
+                    }
+                }
             }
         }
     }
@@ -1536,6 +1628,9 @@ impl TextEditorApp {
         if index >= self.tabs.len() {
             return;
         }
+        if let Some(path) = self.tabs[index].current_path.clone() {
+            self.lsp.close_document(&path);
+        }
         if self.tabs.len() <= 1 {
             self.tabs[0] = DocumentTab::default_new();
             self.active_tab_index = 0;
@@ -1784,6 +1879,9 @@ impl TextEditorApp {
             let warning = self.prepare_for_save(index);
             match self.tabs[index].save() {
                 Ok(_) => {
+                    if let Some(path) = self.tabs[index].current_path.as_deref() {
+                        self.lsp.save_document(path, &self.tabs[index].text_content);
+                    }
                     self.status_message = Some(self.saved_message(warning));
                     self.git.request_refresh();
                     true
@@ -2322,6 +2420,7 @@ fn quiet_request(request: &EditorRequest) -> EditorRequest {
         match_brackets: request.match_brackets,
         hidden: request.hidden.clone(),
         foldable: request.foldable.clone(),
+        diagnostics: request.diagnostics.clone(),
     }
 }
 
@@ -2362,6 +2461,7 @@ impl eframe::App for TextEditorApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_agent(&ctx);
+        self.poll_lsp(&ctx);
         let theme = theme::apply(&ctx, self.theme);
         self.highlighter.set_theme(theme.syntax);
         // `Ctrl` + scroll zooms the text. Taken before the editor is drawn,
@@ -2690,6 +2790,9 @@ impl eframe::App for TextEditorApp {
         if self.show_console && !self.zen_mode {
             self.show_console_panel(ui);
         }
+        if self.show_problems && !self.zen_mode {
+            self.show_problems_panel(ui);
+        }
         // Git Log panel, above the Console when both are shown.
         if self.show_git_log && !self.zen_mode && self.git_log.show(ui, &self.i18n) {
             self.show_git_log = false;
@@ -2833,6 +2936,10 @@ impl eframe::App for TextEditorApp {
             request.auto_edit = Some(language);
             request.editor_settings = self.editor_settings;
             request.match_brackets = true;
+            request.diagnostics = self.tabs[active_idx]
+                .current_path
+                .as_deref()
+                .map_or_else(Vec::new, |p| self.lsp.diagnostics_for(p).to_vec());
             if !too_large {
                 let tab = &mut self.tabs[active_idx];
                 request.hidden = tab.hidden_ranges().to_vec();
@@ -3051,6 +3158,42 @@ impl eframe::App for TextEditorApp {
                 if editor.clicked() && ctx.input(|input| input.modifiers.command) {
                     self.goto_definition(&ctx, None);
                 }
+            }
+            let hovered = drawn.iter().find_map(|(_, (_, _, folds))| folds.hovered_char);
+            if let Some((char_idx, pointer)) = hovered {
+                if let (Some(path), Some(root)) =
+                    (self.tabs[active_idx].current_path.clone(), self.lsp_root())
+                {
+                    let target = (path.clone(), char_idx);
+                    if self.last_hover_target.as_ref() != Some(&target) {
+                        self.last_hover_target = Some(target);
+                        self.lsp_hover_text = None;
+                        let lang = self.tabs[active_idx].effective_language();
+                        let (line, col) =
+                            crate::lsp::char_to_pos(&self.tabs[active_idx].text_content, char_idx);
+                        let waker = Self::lsp_waker(&ctx);
+                        if let Some(id) =
+                            self.lsp.request_hover(&path, lang, &root, line, col, &waker)
+                        {
+                            self.pending_lsp_hover = Some((id, pointer));
+                        }
+                    }
+                }
+            } else {
+                self.last_hover_target = None;
+                self.lsp_hover_text = None;
+            }
+            if let Some((_, ref text)) = self.lsp_hover_text {
+                egui::Tooltip::always_open(
+                    ctx.clone(),
+                    ui.layer_id(),
+                    egui::Id::unique("lsp_hover_tooltip"),
+                    egui::PopupAnchor::Pointer,
+                )
+                .show(|ui| {
+                    ui.set_max_width(480.0);
+                    ui.label(text);
+                });
             }
             match preview_pos {
                 Some(preview_pos) => {

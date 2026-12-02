@@ -400,5 +400,7 @@
   "agent.pick_file": "Cari file untuk dilampirkan…",
   "agent.no_files": "Tidak ada file yang cocok",
   "agent.context_unsaved": "Simpan file dulu: agen butuh path untuk merujuknya.",
-  "agent.context_too_large": "Pilihan terlalu besar untuk dilampirkan (lebih dari 256 KB)."
+  "agent.context_too_large": "Pilihan terlalu besar untuk dilampirkan (lebih dari 256 KB).",
+  "problems.title": "Masalah",
+  "problems.empty": "Tidak ada masalah terdeteksi di workspace."
 }
