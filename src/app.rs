@@ -441,12 +441,18 @@ pub struct TextEditorApp {
     pub git_log: GitLogPanel,
     /// Show the Problems panel below the editor (LSP diagnostics).
     pub show_problems: bool,
-    /// Minimal LSP client manager (diagnostics, definition, hover).
+    /// Minimal LSP client manager (diagnostics, definition, hover, rename, actions).
     pub lsp: crate::lsp::LspManager,
     pub(crate) pending_lsp_def: Option<(u64, u64, String, Language, usize)>,
     pub(crate) pending_lsp_hover: Option<(u64, egui::Pos2)>,
-    pub(crate) last_hover_target: Option<(PathBuf, usize)>,
+    pub(crate) pending_lsp_rename: Option<u64>,
+    pub(crate) pending_lsp_actions: Option<u64>,
+    pub(crate) lsp_rename: Option<LspRenameUi>,
+    pub(crate) lsp_actions: Option<Vec<crate::lsp::CodeAction>>,
+    pub(crate) last_hover_target: Option<(PathBuf, usize, Instant, bool)>,
     pub(crate) lsp_hover_text: Option<(egui::Pos2, String)>,
+    /// In-flight background external formatter job (`Ctrl+Shift+I`).
+    pub(crate) pending_format: Option<PendingFormat>,
     /// Set once exit has been confirmed (or no tabs are dirty), so the native
     /// window close handler lets the window close.
     pub(crate) allow_close: bool,
@@ -492,6 +498,33 @@ pub struct HunkPopup {
     pub line: usize,
     /// Where it opens, beside the marker.
     pub pos: egui::Pos2,
+}
+
+/// State of the LSP Rename Symbol (`F2`) dialog.
+#[derive(Clone, Debug)]
+pub struct LspRenameUi {
+    pub path: PathBuf,
+    pub language: Language,
+    pub line: u32,
+    pub col: u32,
+    pub original: String,
+    pub input: String,
+    pub focus: bool,
+}
+
+/// An external Prettify subprocess running on a background thread.
+pub(crate) struct PendingFormat {
+    pub tab_id: u64,
+    pub original_len: usize,
+    pub original_hash: u64,
+    pub rx: std::sync::mpsc::Receiver<Result<String, String>>,
+}
+
+fn text_hash(text: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// What the app wants done to the editor widget, which only `render_editor`
@@ -586,8 +619,13 @@ impl Default for TextEditorApp {
             lsp: crate::lsp::LspManager::default(),
             pending_lsp_def: None,
             pending_lsp_hover: None,
+            pending_lsp_rename: None,
+            pending_lsp_actions: None,
+            lsp_rename: None,
+            lsp_actions: None,
             last_hover_target: None,
             lsp_hover_text: None,
+            pending_format: None,
             allow_close: false,
             palette: Palette::default(),
             history: History::default(),
@@ -756,14 +794,27 @@ impl TextEditorApp {
             .collect()
     }
 
+    /// Working directory for external formatters on `tab_index` (the file's
+    /// folder, else the open workspace root), so project configs are found.
+    fn format_cwd(&self, tab_index: usize) -> Option<PathBuf> {
+        self.tabs
+            .get(tab_index)
+            .and_then(|t| t.current_path.as_deref())
+            .and_then(Path::parent)
+            .filter(|p| p.is_dir())
+            .map(Path::to_path_buf)
+            .or_else(|| self.explorer.as_ref().map(|e| e.root().to_path_buf()))
+    }
+
     /// Re-indents the active document in place, reporting the outcome in the
     /// status bar.
     pub fn prettify_document(&mut self) {
         let language = self.effective_language();
+        let cwd = self.format_cwd(self.active_tab_index);
         let message = if !prettify::supports(language) {
             (self.i18n.t("msg.prettify_unsupported").to_owned(), true)
         } else {
-            match prettify::prettify(language, &self.active_tab().text_content) {
+            match prettify::prettify_in(language, &self.active_tab().text_content, cwd.as_deref()) {
                 Ok(text) => {
                     if text != self.active_tab().text_content {
                         self.active_tab_mut().text_content = text;
@@ -774,6 +825,80 @@ impl TextEditorApp {
             }
         };
         self.status_message = Some(message);
+    }
+
+    /// Interactive Prettify: formats JSON/HTML/CSS inline immediately and runs
+    /// external formatters (`rustfmt`, `prettier`, `gofmt`, ...) on a
+    /// background thread so the UI never freezes.
+    pub fn prettify_document_async(&mut self, ctx: &egui::Context) {
+        let language = self.effective_language();
+        if !prettify::supports(language) || prettify::is_in_process(language) {
+            let before_len = self.active_tab().text_content.len();
+            let before_hash = text_hash(&self.active_tab().text_content);
+            self.prettify_document();
+            let after = &self.active_tab().text_content;
+            if after.len() != before_len || text_hash(after) != before_hash {
+                self.note_edit(ctx);
+            }
+            return;
+        }
+        let tab = self.active_tab();
+        let tab_id = tab.id;
+        let text = tab.text_content.clone();
+        let original_len = text.len();
+        let original_hash = text_hash(&text);
+        let cwd = self.format_cwd(self.active_tab_index);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let repaint = ctx.clone();
+        std::thread::spawn(move || {
+            let result = prettify::prettify_in(language, &text, cwd.as_deref());
+            let _ = tx.send(result);
+            repaint.request_repaint();
+        });
+        self.pending_format = Some(PendingFormat {
+            tab_id,
+            original_len,
+            original_hash,
+            rx,
+        });
+        self.status_message = Some((self.i18n.t("msg.formatting").to_owned(), false));
+    }
+
+    /// Polls any in-flight background Prettify job and applies it if the tab
+    /// has not been edited since formatting started.
+    fn poll_prettify(&mut self, ctx: &egui::Context) {
+        let result = match self.pending_format.as_ref() {
+            Some(pending) => match pending.rx.try_recv() {
+                Ok(res) => Some(Ok(res)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(())),
+            },
+            None => None,
+        };
+        let Some(outcome) = result else { return };
+        let Some(pending) = self.pending_format.take() else {
+            return;
+        };
+        let Ok(res) = outcome else { return };
+        match res {
+            Ok(formatted) => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == pending.tab_id)
+                    && tab.text_content.len() == pending.original_len
+                    && text_hash(&tab.text_content) == pending.original_hash
+                {
+                    if formatted != tab.text_content {
+                        tab.text_content = formatted;
+                        tab.caret = tab.caret.min(tab.text_content.chars().count());
+                        self.note_edit(ctx);
+                    }
+                    self.status_message = Some((self.i18n.t("msg.prettified").to_owned(), false));
+                }
+            }
+            Err(error) => {
+                self.status_message =
+                    Some((self.i18n.tf("msg.prettify_failed", &[("error", &error)]), true));
+            }
+        }
     }
 
     pub(crate) fn send_editor_key(&mut self, key: egui::Key) {
@@ -1350,7 +1475,246 @@ impl TextEditorApp {
                         self.lsp_hover_text = text.map(|t| (pos, t));
                     }
                 }
+                crate::lsp::LspEvent::Rename { id, edit } => {
+                    if self.pending_lsp_rename == Some(id) {
+                        self.pending_lsp_rename = None;
+                        if edit.is_empty() {
+                            self.status_message =
+                                Some((self.i18n.t("lsp.no_actions").to_owned(), true));
+                        } else {
+                            self.apply_workspace_edit(ctx, edit);
+                        }
+                    }
+                }
+                crate::lsp::LspEvent::CodeActions { id, actions } => {
+                    if self.pending_lsp_actions == Some(id) {
+                        self.pending_lsp_actions = None;
+                        if actions.is_empty() {
+                            self.status_message =
+                                Some((self.i18n.t("lsp.no_actions").to_owned(), false));
+                        } else {
+                            self.lsp_actions = Some(actions);
+                        }
+                    }
+                }
             }
+        }
+        if self.lsp.has_pending_changes() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(220));
+        }
+    }
+
+    /// Opens the Rename Symbol (`F2`) dialog for the identifier under the caret.
+    pub fn open_rename_symbol(&mut self, ctx: &egui::Context, at: Option<usize>) {
+        let Some((word, char_idx)) = self.navigation_word(ctx, at) else {
+            return;
+        };
+        let language = self.effective_language();
+        let Some(path) = self.active_tab().current_path.clone() else {
+            self.status_message = Some((self.i18n.t("lsp.no_server").to_owned(), true));
+            return;
+        };
+        if !crate::lsp::supports(language) || self.lsp_root().is_none() {
+            self.status_message = Some((self.i18n.t("lsp.no_server").to_owned(), true));
+            return;
+        }
+        let (line, col) = crate::lsp::char_to_pos(&self.active_tab().text_content, char_idx);
+        self.lsp_rename = Some(LspRenameUi {
+            path,
+            language,
+            line,
+            col,
+            original: word.clone(),
+            input: word,
+            focus: true,
+        });
+    }
+
+    /// Requests LSP code actions / quick fixes (`Ctrl+.`) at the caret.
+    pub fn trigger_code_actions(&mut self, ctx: &egui::Context, at: Option<usize>) {
+        let language = self.effective_language();
+        let Some(path) = self.active_tab().current_path.clone() else {
+            self.status_message = Some((self.i18n.t("lsp.no_server").to_owned(), true));
+            return;
+        };
+        let Some(root) = self.lsp_root() else {
+            self.status_message = Some((self.i18n.t("lsp.no_server").to_owned(), true));
+            return;
+        };
+        let char_idx = at
+            .or_else(|| self.editor_selection(ctx).map(|(a, _)| a))
+            .unwrap_or(self.active_tab().caret);
+        let (line, col) = crate::lsp::char_to_pos(&self.active_tab().text_content, char_idx);
+        let waker = Self::lsp_waker(ctx);
+        if let Some(id) = self
+            .lsp
+            .request_code_actions(&path, language, &root, line, col, &waker)
+        {
+            self.pending_lsp_actions = Some(id);
+        } else {
+            self.status_message = Some((self.i18n.t("lsp.no_server").to_owned(), true));
+        }
+    }
+
+    /// Applies an LSP `WorkspaceEdit` to open tabs (opening closed files as
+    /// dirty tabs so every edit can be reviewed or saved by the user).
+    pub(crate) fn apply_workspace_edit(
+        &mut self,
+        ctx: &egui::Context,
+        edit: crate::lsp::WorkspaceEdit,
+    ) {
+        let mut touched = 0usize;
+        for (path, edits) in edit {
+            if edits.is_empty() {
+                continue;
+            }
+            let target_canon = path.canonicalize().ok();
+            let existing = self.tabs.iter().position(|t| {
+                t.current_path.as_deref().is_some_and(|p| {
+                    p == path.as_path()
+                        || (target_canon.is_some() && p.canonicalize().ok() == target_canon)
+                })
+            });
+            if let Some(idx) = existing {
+                let updated = crate::lsp::apply_text_edits(&self.tabs[idx].text_content, &edits);
+                if updated != self.tabs[idx].text_content {
+                    self.tabs[idx].text_content = updated;
+                    self.tabs[idx].caret = self.tabs[idx]
+                        .caret
+                        .min(self.tabs[idx].text_content.chars().count());
+                    touched += 1;
+                }
+            } else if let Ok(mut tab) = DocumentTab::from_file(path) {
+                let updated = crate::lsp::apply_text_edits(&tab.text_content, &edits);
+                if updated != tab.text_content {
+                    tab.text_content = updated;
+                    self.tabs.push(tab);
+                    touched += 1;
+                }
+            }
+        }
+        if touched > 0 {
+            self.note_edit(ctx);
+            self.status_message = Some((
+                self.i18n
+                    .tf("lsp.applied_edits", &[("count", &touched.to_string())]),
+                false,
+            ));
+        }
+    }
+
+    fn show_lsp_rename_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut state) = self.lsp_rename.take() else {
+            return;
+        };
+        let mut keep_open = true;
+        let mut submit = false;
+        let title = self.i18n.t("edit.rename_symbol").to_owned();
+        let cancel_label = self.i18n.t("unsaved.cancel").to_owned();
+        let field_id = egui::Id::unique("lsp_rename_input");
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_min_width(300.0);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut state.input)
+                        .id(field_id)
+                        .desired_width(f32::INFINITY),
+                );
+                if std::mem::take(&mut state.focus) {
+                    resp.request_focus();
+                }
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                    keep_open = false;
+                }
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    submit = true;
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let valid = !state.input.trim().is_empty() && state.input.trim() != state.original;
+                    if ui
+                        .add_enabled(valid, egui::Button::new(self.i18n.t("edit.rename_symbol")))
+                        .clicked()
+                    {
+                        submit = true;
+                    }
+                    if ui.button(&cancel_label).clicked() {
+                        keep_open = false;
+                    }
+                });
+            });
+        if submit {
+            let new_name = state.input.trim().to_owned();
+            if !new_name.is_empty() && new_name != state.original {
+                let waker = Self::lsp_waker(ctx);
+                if let Some(root) = self.lsp_root()
+                    && let Some(id) = self.lsp.request_rename(
+                        &state.path,
+                        state.language,
+                        &root,
+                        state.line,
+                        state.col,
+                        &new_name,
+                        &waker,
+                    )
+                {
+                    self.pending_lsp_rename = Some(id);
+                } else {
+                    self.status_message = Some((self.i18n.t("lsp.no_server").to_owned(), true));
+                }
+            }
+            self.editor_request.focus = true;
+        } else if keep_open {
+            self.lsp_rename = Some(state);
+        } else {
+            self.editor_request.focus = true;
+        }
+    }
+
+    fn show_lsp_actions_modal(&mut self, ctx: &egui::Context) {
+        let Some(actions) = self.lsp_actions.take() else {
+            return;
+        };
+        let mut keep_open = true;
+        let mut chosen: Option<crate::lsp::WorkspaceEdit> = None;
+        let title = self.i18n.t("edit.quick_fix").to_owned();
+        let cancel_label = self.i18n.t("unsaved.cancel").to_owned();
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_min_width(320.0);
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                    keep_open = false;
+                }
+                for action in &actions {
+                    if ui
+                        .add(
+                            egui::Button::new(&action.title)
+                                .min_size(egui::vec2(ui.available_width(), 0.0)),
+                        )
+                        .clicked()
+                    {
+                        chosen = Some(action.edit.clone());
+                        keep_open = false;
+                    }
+                }
+                ui.add_space(6.0);
+                if ui.button(&cancel_label).clicked() {
+                    keep_open = false;
+                }
+            });
+        if let Some(edit) = chosen {
+            self.apply_workspace_edit(ctx, edit);
+            self.editor_request.focus = true;
+        } else if keep_open {
+            self.lsp_actions = Some(actions);
+        } else {
+            self.editor_request.focus = true;
         }
     }
 
@@ -1488,19 +1852,26 @@ impl TextEditorApp {
         }
     }
 
+    /// Whether the text editor itself is active (not hidden behind Welcome,
+    /// Git Graph, or Diff View). Shared by shortcuts and menus.
+    pub(crate) fn editor_is_active(&self) -> bool {
+        !self.show_welcome && self.git_graph.is_none() && self.diff_view.is_none()
+    }
+
     /// Runs the action of a keyboard shortcut. Ignored while a dialog waits
     /// for an answer.
     pub fn apply_shortcut(&mut self, ctx: &egui::Context, action: ShortcutAction) {
-        if self.pending_action.is_some() || self.show_about_modal || self.git_confirm.is_some() || self.pending_delete.is_some() {
+        if self.pending_action.is_some()
+            || self.show_about_modal
+            || self.git_confirm.is_some()
+            || self.pending_delete.is_some()
+            || self.lsp_rename.is_some()
+            || self.lsp_actions.is_some()
+        {
             return;
         }
         let agent_focused = self.show_agent && crate::agent_panel::input_has_focus(ctx);
-        if (self.git_graph.is_some()
-            || self.diff_view.is_some()
-            || self.show_welcome
-            || agent_focused)
-            && action.needs_editor()
-        {
+        if (!self.editor_is_active() || agent_focused) && action.needs_editor() {
             return;
         }
         match action {
@@ -1531,12 +1902,13 @@ impl TextEditorApp {
                 self.active_tab_index = (self.active_tab_index + 1) % self.tabs.len();
             }
             ShortcutAction::GotoLine => self.open_goto(),
-            ShortcutAction::Prettify => self.prettify_document(),
+            ShortcutAction::Prettify => self.prettify_document_async(ctx),
             ShortcutAction::ZenMode => self.toggle_zen_mode(ctx),
             ShortcutAction::MarkdownPreview => self.toggle_markdown_preview(),
             ShortcutAction::ToggleConsole => self.toggle_console(ctx),
             ShortcutAction::NewConsole => self.new_console(ctx),
             ShortcutAction::ToggleProblems => self.show_problems = !self.show_problems,
+            ShortcutAction::ToggleGitLog => self.show_git_log = !self.show_git_log,
             ShortcutAction::ToggleAgent => self.toggle_agent_panel(ctx),
             ShortcutAction::NewAgentSession => self.new_agent_session(ctx),
             ShortcutAction::AddSelectionToAgent => self.add_selection_to_agent(ctx),
@@ -1559,6 +1931,8 @@ impl TextEditorApp {
             ShortcutAction::SelectTheme(id) => self.theme = id,
             ShortcutAction::GotoDefinition => self.goto_definition(ctx, None),
             ShortcutAction::FindReferences => self.find_references(ctx, None),
+            ShortcutAction::RenameSymbol => self.open_rename_symbol(ctx, None),
+            ShortcutAction::CodeAction => self.trigger_code_actions(ctx, None),
             ShortcutAction::MoveLineUp => {
                 self.edit_lines(ctx, |text, sel| line_ops::move_lines(text, sel, true));
             }
@@ -2015,6 +2389,7 @@ impl TextEditorApp {
     /// strip a space the user just typed.
     fn prepare_for_save(&mut self, index: usize) -> Option<String> {
         let settings = self.editor_settings;
+        let cwd = self.format_cwd(index);
         let tab = &mut self.tabs[index];
         if settings.trim_trailing_whitespace
             && let Some(text) = line_ops::trim_trailing_whitespace(&tab.text_content)
@@ -2028,7 +2403,7 @@ impl TextEditorApp {
         if !prettify::supports(language) {
             return None;
         }
-        match prettify::prettify(language, &tab.text_content) {
+        match prettify::prettify_in(language, &tab.text_content, cwd.as_deref()) {
             Ok(text) => {
                 if text != tab.text_content {
                     tab.text_content = text;
@@ -2222,6 +2597,15 @@ impl TextEditorApp {
     pub fn open_folder(&mut self, folder: PathBuf) {
         self.agent_workspace_changing(&folder);
         self.lsp.shutdown_all();
+        self.pending_lsp_def = None;
+        self.pending_lsp_hover = None;
+        self.pending_lsp_rename = None;
+        self.pending_lsp_actions = None;
+        self.lsp_rename = None;
+        self.lsp_actions = None;
+        self.lsp_hover_text = None;
+        self.last_hover_target = None;
+        self.pending_format = None;
         self.close_diff_view();
         self.close_tabs_where(0, |_, _| true);
         self.search.stop();
@@ -2611,6 +2995,174 @@ pub struct BlameColumn<'a> {
     pub now: i64,
 }
 
+impl TextEditorApp {
+    /// Handles frame-level keyboard shortcuts and prioritized Escape dismissal.
+    fn handle_frame_shortcuts_and_escape(&mut self, ctx: &egui::Context) {
+        // While the Console has focus the shell gets every key, Escape
+        // included, but the shortcuts that open or hide a terminal.
+        let console_focused =
+            self.show_console && ctx.memory(|m| m.has_focus(terminal::widget_id()));
+        let shortcut = if console_focused {
+            ctx.input_mut(|i| {
+                [
+                    (shortcuts::NEW_CONSOLE, ShortcutAction::NewConsole),
+                    (shortcuts::TOGGLE_CONSOLE, ShortcutAction::ToggleConsole),
+                ]
+                .into_iter()
+                .find(|(shortcut, _)| i.consume_shortcut(shortcut))
+                .map(|(_, action)| action)
+            })
+        } else {
+            ctx.input_mut(consume_shortcut)
+        };
+        if let Some(action) = shortcut {
+            self.apply_shortcut(ctx, action);
+        }
+
+        // Centralized Escape precedence: never steal Escape from foreground
+        // modals, popups, inline Explorer edits, or the Agent `@` picker.
+        let modal_open = self.show_about_modal
+            || self.pending_action.is_some()
+            || self.active_tab().disk_conflict
+            || self.git_confirm.is_some()
+            || self.pending_delete.is_some()
+            || self.lsp_rename.is_some()
+            || self.lsp_actions.is_some();
+        let foreground_overlay = modal_open
+            || self.hunk_popup.is_some()
+            || self.symbol_picker.visible
+            || self.explorer.as_ref().is_some_and(|e| e.is_editing())
+            || (self.show_agent && self.agent.picker_is_open())
+            || self.git_graph.as_ref().is_some_and(|g| g.new_branch.is_some())
+            || egui::Popup::is_any_open(ctx);
+
+        // The palette floats over every bar, so its Escape comes first.
+        if !modal_open
+            && self.palette.visible
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.palette.close();
+            self.editor_request.focus = true;
+        } else if !console_focused && !foreground_overlay {
+            if self.goto.visible
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                self.goto.visible = false;
+                self.editor_request.focus = true;
+            } else if self.find.visible
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                self.close_find();
+            } else if self.search.visible
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                self.close_search();
+            } else if self.diff_view.is_some()
+                && !ctx.egui_wants_keyboard_input()
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                self.close_diff_view();
+            } else if self.git_graph.is_some()
+                && !ctx.egui_wants_keyboard_input()
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                self.toggle_git_graph(ctx);
+            } else if self.zen_mode
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                self.toggle_zen_mode(ctx);
+            }
+        }
+        if self.find.visible {
+            self.refresh_find_matches();
+        }
+    }
+
+    /// Top menu bar (with character count) and bottom status bar.
+    fn show_top_and_status_bars(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        // Read before the menu bar: a click on it takes the editor's focus.
+        let editor_had_focus = ctx.memory(|m| m.has_focus(self.editor_id()));
+
+        if !self.zen_mode {
+            let menu_bar = egui::Panel::top("top_panel").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let [file, view, help] = ["menu.file", "menu.view", "menu.help"]
+                        .map(|key| self.i18n.t(key).to_owned());
+
+                    ui.menu_button(file, |ui| {
+                        self.show_file_menu(ui, ctx);
+                    });
+
+                    let edit = self.i18n.t("menu.edit").to_owned();
+                    ui.menu_button(edit, |ui| {
+                        self.show_edit_menu(ui, ctx);
+                    });
+
+                    ui.menu_button(view, |ui| {
+                        self.show_view_menu(ui);
+                    });
+
+                    ui.menu_button(help, |ui| {
+                        self.show_help_menu(ui);
+                    });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let count = self.active_tab().text_content.chars().count().to_string();
+                        ui.label(self.i18n.tf("toolbar.characters", &[("count", &count)]));
+                    });
+                });
+            });
+            self.note_menu_click(ctx, editor_had_focus, menu_bar.response.rect);
+
+            egui::Panel::bottom("status_bar").show(ui, |ui| {
+                self.show_status_bar(ui);
+            });
+        }
+    }
+
+    /// Modals and floating overlays rendered above the main workspace.
+    fn show_modals_and_overlays(&mut self, ctx: &egui::Context) {
+        about::show(ctx, &mut self.show_about_modal, &mut self.about, &self.i18n);
+        self.show_settings_window(ctx);
+        self.show_bookmarks_window(ctx);
+        self.show_hunk_popup(ctx);
+        self.show_lsp_rename_modal(ctx);
+        self.show_lsp_actions_modal(ctx);
+
+        #[allow(clippy::collapsible_if)]
+        if self.pending_action.is_some() {
+            let prompt_name = match self.pending_action {
+                Some(PendingAction::CloseTab(idx)) => self
+                    .tabs
+                    .get(idx)
+                    .map(|t| t.file_display_name(self.i18n.t("doc.untitled")))
+                    .unwrap_or_else(|| self.file_display_name()),
+                Some(PendingAction::Exit) => self
+                    .tabs
+                    .iter()
+                    .find(|t| t.is_dirty())
+                    .map(|t| t.file_display_name(self.i18n.t("doc.untitled")))
+                    .unwrap_or_else(|| self.file_display_name()),
+                _ => self.file_display_name(),
+            };
+            if let Some(response) = modals::show_unsaved_changes_modal(ctx, &prompt_name, &self.i18n) {
+                self.handle_modal_response(ctx, response);
+            }
+        } else if self.active_tab().disk_conflict {
+            let name = self.file_display_name();
+            if let Some(choice) = modals::show_disk_conflict_modal(ctx, &name, &self.i18n) {
+                self.resolve_disk_conflict(choice);
+            }
+        } else if self.git_confirm.is_some() {
+            self.show_git_confirm(ctx);
+        } else if self.pending_delete.is_some() {
+            self.show_delete_confirm(ctx);
+        }
+
+        self.return_focus_after_menu(ctx);
+    }
+}
+
 impl eframe::App for TextEditorApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string(UI_LANGUAGE_KEY, self.i18n.code().to_owned());
@@ -2633,6 +3185,7 @@ impl eframe::App for TextEditorApp {
         self.handle_close_request(&ctx);
         self.poll_agent(&ctx);
         self.poll_lsp(&ctx);
+        self.poll_prettify(&ctx);
         let theme = theme::apply(&ctx, self.theme);
         self.highlighter.set_theme(theme.syntax);
         // `Ctrl` + scroll zooms the text. Taken before the editor is drawn,
@@ -2669,130 +3222,8 @@ impl eframe::App for TextEditorApp {
             }
         }
 
-        // While the Console has focus the shell gets every key, Escape
-        // included, but the shortcuts that open or hide a terminal.
-        let console_focused =
-            self.show_console && ctx.memory(|m| m.has_focus(terminal::widget_id()));
-        let shortcut = if console_focused {
-            ctx.input_mut(|i| {
-                [
-                    (shortcuts::NEW_CONSOLE, ShortcutAction::NewConsole),
-                    (shortcuts::TOGGLE_CONSOLE, ShortcutAction::ToggleConsole),
-                ]
-                .into_iter()
-                .find(|(shortcut, _)| i.consume_shortcut(shortcut))
-                .map(|(_, action)| action)
-            })
-        } else {
-            ctx.input_mut(consume_shortcut)
-        };
-        if let Some(action) = shortcut {
-            self.apply_shortcut(&ctx, action);
-        }
-
-        // Centralized Escape precedence: never steal Escape from foreground
-        // modals, popups, inline Explorer edits, or the Agent `@` picker.
-        let modal_open = self.show_about_modal
-            || self.pending_action.is_some()
-            || self.active_tab().disk_conflict
-            || self.git_confirm.is_some()
-            || self.pending_delete.is_some();
-        let foreground_overlay = modal_open
-            || self.hunk_popup.is_some()
-            || self.symbol_picker.visible
-            || self.explorer.as_ref().is_some_and(|e| e.is_editing())
-            || (self.show_agent && self.agent.picker_is_open())
-            || self.git_graph.as_ref().is_some_and(|g| g.new_branch.is_some())
-            || egui::Popup::is_any_open(&ctx);
-
-        // The palette floats over every bar, so its Escape comes first.
-        if !modal_open
-            && self.palette.visible
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            self.palette.close();
-            self.editor_request.focus = true;
-        } else if !console_focused && !foreground_overlay {
-            if self.goto.visible
-                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-            {
-                self.goto.visible = false;
-                self.editor_request.focus = true;
-            } else if self.find.visible
-                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-            {
-                self.close_find();
-            } else if self.search.visible
-                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-            {
-                self.close_search();
-            } else if self.diff_view.is_some()
-                && !ctx.egui_wants_keyboard_input()
-                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-            {
-                self.close_diff_view();
-            } else if self.git_graph.is_some()
-                && !ctx.egui_wants_keyboard_input()
-                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-            {
-                self.toggle_git_graph(&ctx);
-            } else if self.zen_mode
-                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-            {
-                self.toggle_zen_mode(&ctx);
-            }
-        }
-        if self.find.visible {
-            self.refresh_find_matches();
-        }
-
-        // Read before the menu bar: a click on it takes the editor's focus.
-        let editor_had_focus = ctx.memory(|m| m.has_focus(self.editor_id()));
-
-        // 1. Top Panel (Menu Bar & Toolbar)
-        if !self.zen_mode {
-        let menu_bar = egui::Panel::top("top_panel").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let [file, view, help] =
-                    ["menu.file", "menu.view", "menu.help"].map(|key| self.i18n.t(key).to_owned());
-
-                // Menu File
-                ui.menu_button(file, |ui| {
-                    self.show_file_menu(ui, &ctx);
-                });
-
-                let edit = self.i18n.t("menu.edit").to_owned();
-                ui.menu_button(edit, |ui| {
-                    self.show_edit_menu(ui, &ctx);
-                });
-
-                // Menu Tampilan
-                ui.menu_button(view, |ui| {
-                    self.show_view_menu(ui);
-                });
-
-                // Menu Help
-                ui.menu_button(help, |ui| {
-                    self.show_help_menu(ui);
-                });
-
-
-                // Info Karakter di sisi kanan
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let count = self.active_tab().text_content.len().to_string();
-                    ui.label(self.i18n.tf("toolbar.characters", &[("count", &count)]));
-                });
-            });
-        });
-        self.note_menu_click(&ctx, editor_had_focus, menu_bar.response.rect);
-
-        // 2. Bottom Status Bar Panel
-        }
-        if !self.zen_mode {
-            egui::Panel::bottom("status_bar").show(ui, |ui| {
-                self.show_status_bar(ui);
-            });
-        }
+        self.handle_frame_shortcuts_and_escape(&ctx);
+        self.show_top_and_status_bars(ui, &ctx);
 
         if self.search.visible {
             self.search.poll();
@@ -3319,29 +3750,48 @@ impl eframe::App for TextEditorApp {
                     self.goto_definition(&ctx, None);
                 }
             }
+            const HOVER_DWELL: std::time::Duration = std::time::Duration::from_millis(250);
             let hovered = drawn.iter().find_map(|(_, (_, _, folds))| folds.hovered_char);
             if let Some((char_idx, pointer)) = hovered {
                 if let (Some(path), Some(root)) =
                     (self.tabs[active_idx].current_path.clone(), self.lsp_root())
                 {
-                    let target = (path.clone(), char_idx);
-                    if self.last_hover_target.as_ref() != Some(&target) {
-                        self.last_hover_target = Some(target);
+                    let now = Instant::now();
+                    let same_target = self
+                        .last_hover_target
+                        .as_ref()
+                        .is_some_and(|(p, c, _, _)| p == &path && *c == char_idx);
+                    if !same_target {
+                        self.last_hover_target = Some((path, char_idx, now, false));
                         self.lsp_hover_text = None;
-                        let lang = self.tabs[active_idx].effective_language();
-                        let (line, col) =
-                            crate::lsp::char_to_pos(&self.tabs[active_idx].text_content, char_idx);
-                        let waker = Self::lsp_waker(&ctx);
-                        if let Some(id) =
-                            self.lsp.request_hover(&path, lang, &root, line, col, &waker)
-                        {
-                            self.pending_lsp_hover = Some((id, pointer));
+                        self.pending_lsp_hover = None;
+                        ctx.request_repaint_after(HOVER_DWELL);
+                    } else if let Some((ref p, _, since, ref mut sent)) = self.last_hover_target
+                        && !*sent
+                    {
+                        let elapsed = now.saturating_duration_since(since);
+                        if elapsed >= HOVER_DWELL {
+                            *sent = true;
+                            let lang = self.tabs[active_idx].effective_language();
+                            let (line, col) = crate::lsp::char_to_pos(
+                                &self.tabs[active_idx].text_content,
+                                char_idx,
+                            );
+                            let waker = Self::lsp_waker(&ctx);
+                            if let Some(id) =
+                                self.lsp.request_hover(p, lang, &root, line, col, &waker)
+                            {
+                                self.pending_lsp_hover = Some((id, pointer));
+                            }
+                        } else {
+                            ctx.request_repaint_after(HOVER_DWELL - elapsed);
                         }
                     }
                 }
             } else {
                 self.last_hover_target = None;
                 self.lsp_hover_text = None;
+                self.pending_lsp_hover = None;
             }
             let diag_tooltip_shown = drawn.iter().any(|(_, (_, _, folds))| folds.showing_diag_tooltip);
             if !diag_tooltip_shown
@@ -3387,44 +3837,7 @@ impl eframe::App for TextEditorApp {
             }
         }
 
-        // 5. Modals & Dialogs
-        about::show(&ctx, &mut self.show_about_modal, &mut self.about, &self.i18n);
-
-        self.show_settings_window(&ctx);
-        self.show_bookmarks_window(&ctx);
-        self.show_hunk_popup(&ctx);
-
-        #[allow(clippy::collapsible_if)]
-        if self.pending_action.is_some() {
-            let prompt_name = match self.pending_action {
-                Some(PendingAction::CloseTab(idx)) => self
-                    .tabs
-                    .get(idx)
-                    .map(|t| t.file_display_name(self.i18n.t("doc.untitled")))
-                    .unwrap_or_else(|| self.file_display_name()),
-                Some(PendingAction::Exit) => self
-                    .tabs
-                    .iter()
-                    .find(|t| t.is_dirty())
-                    .map(|t| t.file_display_name(self.i18n.t("doc.untitled")))
-                    .unwrap_or_else(|| self.file_display_name()),
-                _ => self.file_display_name(),
-            };
-            if let Some(response) = modals::show_unsaved_changes_modal(&ctx, &prompt_name, &self.i18n) {
-                self.handle_modal_response(&ctx, response);
-            }
-        } else if self.active_tab().disk_conflict {
-            let name = self.file_display_name();
-            if let Some(choice) = modals::show_disk_conflict_modal(&ctx, &name, &self.i18n) {
-                self.resolve_disk_conflict(choice);
-            }
-        } else if self.git_confirm.is_some() {
-            self.show_git_confirm(&ctx);
-        } else if self.pending_delete.is_some() {
-            self.show_delete_confirm(&ctx);
-        }
-
-        self.return_focus_after_menu(&ctx);
+        self.show_modals_and_overlays(&ctx);
 
         // The status bar is drawn before the editor moves the caret and its
         // edits move the bookmarks; draw the frame again when it is stale.

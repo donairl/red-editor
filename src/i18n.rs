@@ -137,13 +137,28 @@ impl I18n {
             .map_or(key, String::as_str)
     }
 
-    /// [`Self::t`] with every `{name}` token replaced by its value.
+    /// [`Self::t`] with every `{name}` token replaced by its value in a single
+    /// pass (so a value containing `{other}` is never expanded again).
     pub fn tf(&self, key: &str, args: &[(&str, &str)]) -> String {
-        let mut text = self.t(key).to_owned();
-        for (name, value) in args {
-            text = text.replace(&format!("{{{name}}}"), value);
+        let template = self.t(key);
+        let mut out = String::with_capacity(template.len());
+        let mut rest = template;
+        while let Some(open) = rest.find('{') {
+            out.push_str(&rest[..open]);
+            let after_open = &rest[open + 1..];
+            if let Some(close) = after_open.find('}') {
+                let name = &after_open[..close];
+                if let Some(&(_, value)) = args.iter().find(|&&(k, _)| k == name) {
+                    out.push_str(value);
+                    rest = &after_open[close + 1..];
+                    continue;
+                }
+            }
+            out.push('{');
+            rest = after_open;
         }
-        text
+        out.push_str(rest);
+        out
     }
 
     /// Switches to the language `code`; false (and no change) if unknown.
@@ -299,6 +314,22 @@ mod tests {
     }
 
     #[test]
+    fn test_tf_does_not_expand_placeholders_inside_values() {
+        let i18n = I18n::builtin();
+        assert_eq!(
+            i18n.tf(
+                "status.document",
+                &[("name", "{modified}"), ("modified", " *")]
+            ),
+            "Dokumen: {modified} *"
+        );
+        assert_eq!(
+            i18n.tf("status.position", &[("line", "{col}"), ("col", "42")]),
+            "Baris {col}, Kolom 42"
+        );
+    }
+
+    #[test]
     fn test_load_adds_and_merges_languages() {
         let dir = lang_dir(
             "merge",
@@ -384,41 +415,62 @@ mod tests {
         assert!(dirs.iter().all(|d| d.ends_with("assets/lang")));
     }
 
-    /// Every key passed to `t("…")` or `tf("…"` in the UI code exists in the
-    /// Indonesian file, so no label ever shows as a raw key.
+    /// Recursively collects every `.rs` file under `dir`.
+    fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// Every key passed to `t("…")` or `tf("…")` anywhere in `src/**/*.rs`
+    /// exists in the Indonesian file, so no label ever shows as a raw key.
     #[test]
     fn test_every_key_used_in_code_exists() {
-        let sources = [
-            include_str!("app.rs"),
-            include_str!("modals.rs"),
-            include_str!("file_browser.rs"),
-            include_str!("find.rs"),
-            include_str!("search.rs"),
-            include_str!("activity_bar.rs"),
-            include_str!("terminal.rs"),
-            include_str!("source_control.rs"),
-            include_str!("about.rs"),
-            include_str!("palette.rs"),
-            include_str!("menus.rs"),
-            include_str!("status_bar.rs"),
-            include_str!("console_panel.rs"),
-            include_str!("drop.rs"),
-        ];
+        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect_rs_files(&src_dir, &mut files);
+        files.sort();
+        assert!(files.len() > 20, "expected all src/**/*.rs files, found {}", files.len());
+
         let known = keys(BUILTIN[0].1);
         let mut used = HashSet::new();
-        for source in sources {
+        for path in &files {
+            if path.file_name().is_some_and(|n| n == "i18n.rs") {
+                continue;
+            }
+            let source = fs::read_to_string(path).unwrap();
             for pattern in ["t(\"", "tf(\""] {
                 for (at, _) in source.match_indices(pattern) {
+                    // Require a method/identifier boundary before `t(`/`tf(` so
+                    // calls like `format("...")` or `expect("...")` are skipped.
+                    let prev = source[..at].bytes().last();
+                    if prev.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                        continue;
+                    }
                     let rest = &source[at + pattern.len()..];
-                    let key = &rest[..rest.find('"').unwrap()];
+                    let Some(end) = rest.find('"') else { continue };
+                    let key = &rest[..end];
                     // Translation keys are dotted; skips e.g. `select("en")`.
-                    if key.contains('.') && !key.contains(' ') {
+                    if key.contains('.')
+                        && !key.contains(' ')
+                        && !key.contains('/')
+                        && !key.contains('\\')
+                        && !key.contains('{')
+                    {
                         used.insert(key.to_owned());
                     }
                 }
             }
         }
-        assert!(used.len() > 30, "scanner found only {} keys", used.len());
+        assert!(used.len() > 100, "scanner found only {} keys", used.len());
         let missing: Vec<&String> = used.difference(&known).collect();
         assert!(missing.is_empty(), "keys missing from id.json: {missing:?}");
     }

@@ -42,7 +42,6 @@
   "search.query": "Cari di folder",
   "search.run": "Cari",
   "search.no_folder": "Buka folder dulu untuk mencari di file.",
-  "search.searching": "Mencari...",
   "search.summary": "{count} hasil di {files} file",
   "search.limit": "Menampilkan {count} hasil pertama.",
   "goto.hint": "Nomor baris (1-{max})",
@@ -142,7 +141,6 @@
   "msg.comment_unsupported": "Bahasa ini tidak punya sintaks komentar.",
   "msg.language_load_failed": "Gagal memuat bahasa {file}: {error}",
 
-  "about.title": "Tentang Red Text Editor",
   "about.version": "Versi {version}",
   "about.description": "Editor teks ringan bergaya VS Code, dibangun dengan Rust dan egui.",
   "about.close": "Tutup",
@@ -402,5 +400,11 @@
   "agent.context_unsaved": "Simpan file dulu: agen butuh path untuk merujuknya.",
   "agent.context_too_large": "Pilihan terlalu besar untuk dilampirkan (lebih dari 256 KB).",
   "problems.title": "Masalah",
-  "problems.empty": "Tidak ada masalah terdeteksi di workspace."
+  "problems.empty": "Tidak ada masalah terdeteksi di workspace.",
+  "edit.rename_symbol": "Ubah Nama Simbol",
+  "edit.quick_fix": "Perbaikan Cepat…",
+  "lsp.no_actions": "Tidak ada tindakan kode yang tersedia.",
+  "lsp.no_server": "Tidak ada language server yang berjalan untuk file ini.",
+  "lsp.applied_edits": "Perubahan diterapkan ke {count} file.",
+  "msg.formatting": "Memformat…"
 }

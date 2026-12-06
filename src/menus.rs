@@ -120,7 +120,7 @@ impl TextEditorApp {
         let ctx = ui.ctx().clone();
         // Folding acts on the editor, which the start page and the Git
         // Graph hide.
-        let editing = !self.show_welcome && self.git_graph.is_none() && self.diff_view.is_none();
+        let editing = self.editor_is_active();
         let fold_items = [
             ("view.fold", shortcuts::label(&ctx, &shortcuts::FOLD), ShortcutAction::Fold),
             ("view.unfold", shortcuts::label(&ctx, &shortcuts::UNFOLD), ShortcutAction::Unfold),
@@ -356,7 +356,7 @@ impl TextEditorApp {
         ui.separator();
         self.show_clipboard_items(ui, ctx);
         ui.separator();
-        let editing = !self.show_welcome;
+        let editing = self.editor_is_active();
         if ui
             .add_enabled_ui(editing, |ui| {
                 item(ui, self.i18n.t("edit.find"), &shortcuts::FIND)
@@ -456,7 +456,10 @@ impl TextEditorApp {
             clicked
         };
         // Markdown has an outline of headings, but no identifiers to follow.
-        let (outline, navigable) = (symbols::supports(language), symbols::navigates(language));
+        let (outline, navigable) = (
+            editing && symbols::supports(language),
+            editing && symbols::navigates(language),
+        );
         if nav_item(ui, self.i18n.t("edit.goto_symbol"), &shortcuts::GOTO_SYMBOL, outline) {
             self.open_symbol_picker();
         }
@@ -476,17 +479,33 @@ impl TextEditorApp {
         ) {
             self.find_references(ctx, None);
         }
+        if nav_item(
+            ui,
+            self.i18n.t("edit.rename_symbol"),
+            &shortcuts::RENAME_SYMBOL,
+            navigable,
+        ) {
+            self.open_rename_symbol(ctx, None);
+        }
+        if nav_item(
+            ui,
+            self.i18n.t("edit.quick_fix"),
+            &shortcuts::CODE_ACTION,
+            navigable,
+        ) {
+            self.trigger_code_actions(ctx, None);
+        }
         ui.separator();
         let prettify_label = self.i18n.t("edit.prettify");
         let prettify_shortcut = shortcuts::label(ctx, &shortcuts::PRETTIFY);
         if ui
             .add_enabled(
-                prettify::supports(self.effective_language()),
+                editing && prettify::supports(self.effective_language()),
                 egui::Button::new(prettify_label).shortcut_text(prettify_shortcut),
             )
             .clicked()
         {
-            self.prettify_document();
+            self.prettify_document_async(ctx);
             ui.close();
         }
     }
@@ -552,6 +571,20 @@ impl TextEditorApp {
                 ) {
                     self.find_references(ctx, at);
                 }
+                if item(
+                    ui,
+                    self.i18n.t("edit.rename_symbol"),
+                    &shortcuts::RENAME_SYMBOL,
+                ) {
+                    self.open_rename_symbol(ctx, at);
+                }
+                if item(
+                    ui,
+                    self.i18n.t("edit.quick_fix"),
+                    &shortcuts::CODE_ACTION,
+                ) {
+                    self.trigger_code_actions(ctx, at);
+                }
             }
             if let Some(line) = self.context_line(ctx) {
                 ui.separator();
@@ -606,7 +639,7 @@ impl TextEditorApp {
         }
         self.show_recent_menu(ui);
         ui.separator();
-        let editing = !self.show_welcome;
+        let editing = self.editor_is_active();
         if ui
             .add_enabled_ui(editing, |ui| {
                 item(ui, self.i18n.t("file.save"), &shortcuts::SAVE)

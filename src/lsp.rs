@@ -59,12 +59,34 @@ pub struct Location {
     pub col: u32,
 }
 
+/// A text edit returned by `textDocument/rename` or `textDocument/codeAction`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextEdit {
+    pub start_line: u32,
+    pub start_col: u32,
+    pub end_line: u32,
+    pub end_col: u32,
+    pub new_text: String,
+}
+
+/// Edits grouped by file path.
+pub type WorkspaceEdit = Vec<(PathBuf, Vec<TextEdit>)>;
+
+/// A code action / quick fix with an applicable workspace edit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeAction {
+    pub title: String,
+    pub edit: WorkspaceEdit,
+}
+
 /// Events produced by [`LspManager::poll`] for the UI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LspEvent {
     DiagnosticsUpdated,
     Definition { id: u64, locations: Vec<Location> },
     Hover { id: u64, text: Option<String> },
+    Rename { id: u64, edit: WorkspaceEdit },
+    CodeActions { id: u64, actions: Vec<CodeAction> },
 }
 
 /// Server launch specification for a language.
@@ -73,6 +95,11 @@ pub struct ServerSpec {
     pub program: &'static str,
     pub args: &'static [&'static str],
     pub language_id: &'static str,
+}
+
+/// Whether an LSP server configuration exists for `language`.
+pub fn supports(language: Language) -> bool {
+    server_for_language(language).is_some()
 }
 
 /// Maps an editor language to its default language server, if any.
@@ -105,6 +132,8 @@ pub fn server_for_language(language: Language) -> Option<ServerSpec> {
 const MAX_LSP_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum consecutive crashes before stopping automatic server restarts.
 const MAX_SERVER_CRASHES: u32 = 3;
+/// Debounce window for `textDocument/didChange` notifications while typing.
+const DID_CHANGE_DEBOUNCE: Duration = Duration::from_millis(200);
 
 /// Converts a filesystem path to an RFC 3986 percent-encoded `file://` URI.
 pub fn path_to_uri(path: &Path) -> String {
@@ -277,6 +306,8 @@ enum PendingKind {
     Initialize,
     Definition,
     Hover,
+    Rename,
+    CodeAction,
 }
 
 struct ServerEntry {
@@ -413,6 +444,7 @@ pub struct LspManager {
     failures: HashMap<ServerKey, (u32, Instant)>,
     next_id: u64,
     open_docs: HashMap<PathBuf, (ServerKey, i32, u64)>,
+    pending_changes: HashMap<PathBuf, (ServerKey, String, u64, Instant)>,
     diagnostics: HashMap<PathBuf, Arc<[Diagnostic]>>,
 }
 
@@ -484,11 +516,43 @@ impl LspManager {
     pub fn shutdown_all(&mut self) {
         self.servers.clear();
         self.open_docs.clear();
+        self.pending_changes.clear();
         self.diagnostics.clear();
         self.failures.clear();
     }
 
+    /// Flushes a debounced `didChange` for `path`, if one is queued.
+    pub fn flush_pending_change(&mut self, path: &Path) {
+        let Some((key, text, text_hash, _)) = self.pending_changes.remove(path) else {
+            return;
+        };
+        let Some((doc_key, version, last_hash)) = self.open_docs.get_mut(path) else {
+            return;
+        };
+        if *doc_key != key {
+            return;
+        }
+        *last_hash = text_hash;
+        *version += 1;
+        let version = *version;
+        if let Some(server) = self.servers.get_mut(&key) {
+            server.send_notification(
+                "textDocument/didChange",
+                json!({
+                    "textDocument": { "uri": path_to_uri(path), "version": version },
+                    "contentChanges": [{ "text": text }],
+                }),
+            );
+        }
+    }
+
+    /// Whether a debounced `didChange` is waiting to flush.
+    pub fn has_pending_changes(&self) -> bool {
+        !self.pending_changes.is_empty()
+    }
+
     /// Synchronizes an open document's full text with its language server.
+    /// Initial `didOpen` sends immediately; subsequent edits debounce by 200ms.
     pub fn sync_document(
         &mut self,
         path: &Path,
@@ -510,41 +574,41 @@ impl LspManager {
         }
         let Some(key) = self.ensure_server(language, root, waker) else { return };
         let text_hash = hash_text(text);
-        if let Some((_, _, last_hash)) = self.open_docs.get(path)
-            && *last_hash == text_hash
+        if let Some((_, _, pending_hash, _)) = self.pending_changes.get(path)
+            && *pending_hash == text_hash
         {
+            return;
+        }
+        if let Some((_, _, last_hash)) = self.open_docs.get(path) {
+            if *last_hash == text_hash {
+                self.pending_changes.remove(path);
+                return;
+            }
+            self.pending_changes.insert(
+                path.to_path_buf(),
+                (key, text.to_owned(), text_hash, Instant::now() + DID_CHANGE_DEBOUNCE),
+            );
             return;
         }
         let uri = path_to_uri(path);
         let Some(server) = self.servers.get_mut(&key) else { return };
-        if let Some((_, version, last_hash)) = self.open_docs.get_mut(path) {
-            *last_hash = text_hash;
-            *version += 1;
-            server.send_notification(
-                "textDocument/didChange",
-                json!({
-                    "textDocument": { "uri": uri, "version": *version },
-                    "contentChanges": [{ "text": text }],
-                }),
-            );
-        } else {
-            self.open_docs.insert(path.to_path_buf(), (key, 1, text_hash));
-            server.send_notification(
-                "textDocument/didOpen",
-                json!({
-                    "textDocument": {
-                        "uri": uri,
-                        "languageId": spec.language_id,
-                        "version": 1,
-                        "text": text,
-                    }
-                }),
-            );
-        }
+        self.open_docs.insert(path.to_path_buf(), (key, 1, text_hash));
+        server.send_notification(
+            "textDocument/didOpen",
+            json!({
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": spec.language_id,
+                    "version": 1,
+                    "text": text,
+                }
+            }),
+        );
     }
 
     /// Notifies the language server that a document was saved.
     pub fn save_document(&mut self, path: &Path, text: &str) {
+        self.flush_pending_change(path);
         let Some((key, _, _)) = self.open_docs.get(path) else { return };
         if let Some(server) = self.servers.get_mut(key) {
             server.send_notification(
@@ -559,6 +623,7 @@ impl LspManager {
 
     /// Notifies the language server that a document was closed.
     pub fn close_document(&mut self, path: &Path) {
+        self.pending_changes.remove(path);
         let Some((key, _, _)) = self.open_docs.remove(path) else { return };
         self.diagnostics.remove(path);
         if let Some(server) = self.servers.get_mut(&key) {
@@ -579,6 +644,7 @@ impl LspManager {
         utf16_col: u32,
         waker: &Waker,
     ) -> Option<u64> {
+        self.flush_pending_change(path);
         let key = self.ensure_server(language, root, waker)?;
         if !self.servers.get(&key)?.ready {
             return None;
@@ -606,6 +672,7 @@ impl LspManager {
         utf16_col: u32,
         waker: &Waker,
     ) -> Option<u64> {
+        self.flush_pending_change(path);
         let key = self.ensure_server(language, root, waker)?;
         if !self.servers.get(&key)?.ready {
             return None;
@@ -623,8 +690,97 @@ impl LspManager {
         ))
     }
 
-    /// Drains all incoming LSP messages from all running servers.
+    /// Sends a `textDocument/rename` request if a ready server exists.
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_rename(
+        &mut self,
+        path: &Path,
+        language: Language,
+        root: &Path,
+        line: u32,
+        utf16_col: u32,
+        new_name: &str,
+        waker: &Waker,
+    ) -> Option<u64> {
+        self.flush_pending_change(path);
+        let key = self.ensure_server(language, root, waker)?;
+        if !self.servers.get(&key)?.ready {
+            return None;
+        }
+        let id = self.alloc_id();
+        let server = self.servers.get_mut(&key)?;
+        Some(server.send_request(
+            id,
+            PendingKind::Rename,
+            "textDocument/rename",
+            json!({
+                "textDocument": { "uri": path_to_uri(path) },
+                "position": { "line": line, "character": utf16_col },
+                "newName": new_name,
+            }),
+        ))
+    }
+
+    /// Sends a `textDocument/codeAction` request if a ready server exists.
+    pub fn request_code_actions(
+        &mut self,
+        path: &Path,
+        language: Language,
+        root: &Path,
+        line: u32,
+        utf16_col: u32,
+        waker: &Waker,
+    ) -> Option<u64> {
+        self.flush_pending_change(path);
+        let key = self.ensure_server(language, root, waker)?;
+        if !self.servers.get(&key)?.ready {
+            return None;
+        }
+        let diags: Vec<Value> = self
+            .diagnostics_for(path)
+            .iter()
+            .filter(|d| d.start_line <= line && line <= d.end_line)
+            .map(|d| {
+                json!({
+                    "range": {
+                        "start": { "line": d.start_line, "character": d.start_col },
+                        "end": { "line": d.end_line, "character": d.end_col },
+                    },
+                    "severity": d.severity as u64,
+                    "message": d.message,
+                })
+            })
+            .collect();
+        let id = self.alloc_id();
+        let server = self.servers.get_mut(&key)?;
+        Some(server.send_request(
+            id,
+            PendingKind::CodeAction,
+            "textDocument/codeAction",
+            json!({
+                "textDocument": { "uri": path_to_uri(path) },
+                "range": {
+                    "start": { "line": line, "character": utf16_col },
+                    "end": { "line": line, "character": utf16_col },
+                },
+                "context": { "diagnostics": diags },
+            }),
+        ))
+    }
+
+    /// Drains all incoming LSP messages from all running servers and flushes
+    /// any debounced `didChange` notifications that are due.
     pub fn poll(&mut self) -> Vec<LspEvent> {
+        let now = Instant::now();
+        let due: Vec<PathBuf> = self
+            .pending_changes
+            .iter()
+            .filter(|(_, (_, _, _, at))| *at <= now)
+            .map(|(p, _)| p.clone())
+            .collect();
+        for path in due {
+            self.flush_pending_change(&path);
+        }
         let mut events = Vec::new();
         let mut dead_keys = Vec::new();
         for (key, server) in &mut self.servers {
@@ -674,6 +830,18 @@ impl LspManager {
                                             text: if has_error { None } else { parse_hover(&result) },
                                         });
                                     }
+                                    PendingKind::Rename => {
+                                        events.push(LspEvent::Rename {
+                                            id,
+                                            edit: if has_error { Vec::new() } else { parse_workspace_edit(&result) },
+                                        });
+                                    }
+                                    PendingKind::CodeAction => {
+                                        events.push(LspEvent::CodeActions {
+                                            id,
+                                            actions: if has_error { Vec::new() } else { parse_code_actions(&result) },
+                                        });
+                                    }
                                 }
                             }
                         } else if method == Some("textDocument/publishDiagnostics")
@@ -703,6 +871,7 @@ impl LspManager {
                 .collect();
             for path in stale_paths {
                 self.open_docs.remove(&path);
+                self.pending_changes.remove(&path);
                 if self.diagnostics.remove(&path).is_some() {
                     cleared = true;
                 }
@@ -826,6 +995,96 @@ pub fn parse_hover(result: &Value) -> Option<String> {
     if trimmed.is_empty() { None } else { Some(trimmed.to_owned()) }
 }
 
+fn parse_text_edits(list: &[Value]) -> Vec<TextEdit> {
+    let mut edits = Vec::with_capacity(list.len());
+    for item in list {
+        let Some(range) = item.get("range") else { continue };
+        let start = range.get("start");
+        let end = range.get("end");
+        let start_line = start.and_then(|s| s.get("line")).and_then(Value::as_u64).unwrap_or(0) as u32;
+        let start_col = start.and_then(|s| s.get("character")).and_then(Value::as_u64).unwrap_or(0) as u32;
+        let end_line = end.and_then(|s| s.get("line")).and_then(Value::as_u64).unwrap_or(start_line as u64) as u32;
+        let end_col = end.and_then(|s| s.get("character")).and_then(Value::as_u64).unwrap_or(start_col as u64) as u32;
+        let Some(new_text) = item.get("newText").and_then(Value::as_str) else { continue };
+        edits.push(TextEdit {
+            start_line,
+            start_col,
+            end_line,
+            end_col,
+            new_text: new_text.to_owned(),
+        });
+    }
+    edits
+}
+
+/// Parses an LSP `WorkspaceEdit` (`changes` and/or `documentChanges`).
+pub fn parse_workspace_edit(value: &Value) -> WorkspaceEdit {
+    let mut by_path: HashMap<PathBuf, Vec<TextEdit>> = HashMap::new();
+    if let Some(changes) = value.get("changes").and_then(Value::as_object) {
+        for (uri, edits_val) in changes {
+            if let (Some(path), Some(arr)) = (uri_to_path(uri), edits_val.as_array()) {
+                by_path.entry(path).or_default().extend(parse_text_edits(arr));
+            }
+        }
+    }
+    if let Some(doc_changes) = value.get("documentChanges").and_then(Value::as_array) {
+        for entry in doc_changes {
+            let uri = entry
+                .get("textDocument")
+                .and_then(|d| d.get("uri"))
+                .and_then(Value::as_str);
+            let edits_arr = entry.get("edits").and_then(Value::as_array);
+            if let (Some(uri), Some(arr)) = (uri, edits_arr)
+                && let Some(path) = uri_to_path(uri)
+            {
+                by_path.entry(path).or_default().extend(parse_text_edits(arr));
+            }
+        }
+    }
+    let mut out: WorkspaceEdit = by_path.into_iter().filter(|(_, e)| !e.is_empty()).collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Parses an LSP `textDocument/codeAction` response, keeping actions with edits.
+pub fn parse_code_actions(result: &Value) -> Vec<CodeAction> {
+    let Some(arr) = result.as_array() else {
+        return Vec::new();
+    };
+    let mut actions = Vec::new();
+    for item in arr {
+        let Some(title) = item.get("title").and_then(Value::as_str) else { continue };
+        let Some(edit_val) = item.get("edit") else { continue };
+        let edit = parse_workspace_edit(edit_val);
+        if !edit.is_empty() {
+            actions.push(CodeAction { title: title.to_owned(), edit });
+        }
+    }
+    actions
+}
+
+/// Applies a set of non-overlapping LSP `TextEdit`s to `text` in reverse order.
+pub fn apply_text_edits(text: &str, edits: &[TextEdit]) -> String {
+    let mut resolved: Vec<(usize, usize, &str)> = edits
+        .iter()
+        .map(|e| {
+            let start = pos_to_char(text, e.start_line, e.start_col);
+            let end = pos_to_char(text, e.end_line, e.end_col).max(start);
+            (start, end, e.new_text.as_str())
+        })
+        .collect();
+    resolved.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut out = text.to_owned();
+    for (start_ch, end_ch, replacement) in resolved {
+        let start_b = out.char_indices().nth(start_ch).map_or(out.len(), |(b, _)| b);
+        let end_b = out.char_indices().nth(end_ch).map_or(out.len(), |(b, _)| b);
+        if start_b <= end_b {
+            out.replace_range(start_b..end_b, replacement);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -904,5 +1163,83 @@ mod tests {
 
         let hover_res = json!({ "contents": { "kind": "markdown", "value": "fn main()" } });
         assert_eq!(parse_hover(&hover_res).as_deref(), Some("fn main()"));
+    }
+
+    #[test]
+    fn test_parse_workspace_edit_changes_and_document_changes() {
+        let edit = parse_workspace_edit(&json!({
+            "changes": {
+                "file:///tmp/a.rs": [
+                    {
+                        "range": { "start": { "line": 0, "character": 4 }, "end": { "line": 0, "character": 7 } },
+                        "newText": "bar"
+                    }
+                ]
+            },
+            "documentChanges": [
+                {
+                    "textDocument": { "uri": "file:///tmp/b.rs", "version": 1 },
+                    "edits": [
+                        {
+                            "range": { "start": { "line": 1, "character": 0 }, "end": { "line": 1, "character": 3 } },
+                            "newText": "baz"
+                        }
+                    ]
+                }
+            ]
+        }));
+        assert_eq!(edit.len(), 2);
+        assert_eq!(edit[0].0, PathBuf::from("/tmp/a.rs"));
+        assert_eq!(edit[0].1[0].new_text, "bar");
+        assert_eq!(edit[1].0, PathBuf::from("/tmp/b.rs"));
+        assert_eq!(edit[1].1[0].new_text, "baz");
+    }
+
+    #[test]
+    fn test_parse_code_actions_filters_editless_entries() {
+        let actions = parse_code_actions(&json!([
+            { "title": "Command only", "command": { "title": "Run", "command": "x" } },
+            {
+                "title": "Import std::fmt",
+                "edit": {
+                    "changes": {
+                        "file:///tmp/main.rs": [
+                            {
+                                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } },
+                                "newText": "use std::fmt;\n"
+                            }
+                        ]
+                    }
+                }
+            }
+        ]));
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].title, "Import std::fmt");
+        assert_eq!(actions[0].edit.len(), 1);
+    }
+
+    #[test]
+    fn test_apply_text_edits_reverse_order_and_utf16() {
+        let src = "let 🦀 = foo;\nlet y = foo;\n";
+        let edits = vec![
+            TextEdit {
+                start_line: 0,
+                start_col: 9,
+                end_line: 0,
+                end_col: 12,
+                new_text: "renamed".to_owned(),
+            },
+            TextEdit {
+                start_line: 1,
+                start_col: 8,
+                end_line: 1,
+                end_col: 11,
+                new_text: "renamed".to_owned(),
+            },
+        ];
+        assert_eq!(
+            apply_text_edits(src, &edits),
+            "let 🦀 = renamed;\nlet y = renamed;\n"
+        );
     }
 }

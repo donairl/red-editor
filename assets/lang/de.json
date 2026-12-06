@@ -42,7 +42,6 @@
   "search.query": "Im Ordner suchen",
   "search.run": "Suchen",
   "search.no_folder": "Öffne zuerst einen Ordner, um in Dateien zu suchen.",
-  "search.searching": "Suche läuft...",
   "search.summary": "{count} Treffer in {files} Dateien",
   "search.limit": "Die ersten {count} Treffer werden angezeigt.",
   "goto.hint": "Zeilennummer (1-{max})",
@@ -142,7 +141,6 @@
   "msg.comment_unsupported": "Diese Sprache hat keine Kommentarsyntax.",
   "msg.language_load_failed": "Sprache {file} konnte nicht geladen werden: {error}",
 
-  "about.title": "Über Red Text Editor",
   "about.version": "Version {version}",
   "about.description": "Ein leichter Texteditor im Stil von VS Code, gebaut mit Rust und egui.",
   "about.close": "Schließen",
@@ -402,5 +400,11 @@
   "agent.context_unsaved": "Speichere die Datei zuerst: Der Agent braucht einen Pfad, auf den er verweisen kann.",
   "agent.context_too_large": "Die Auswahl ist zu groß zum Anhängen (über 256 KB).",
   "problems.title": "Probleme",
-  "problems.empty": "Keine Probleme im Arbeitsbereich erkannt."
+  "problems.empty": "Keine Probleme im Arbeitsbereich erkannt.",
+  "edit.rename_symbol": "Symbol umbenennen",
+  "edit.quick_fix": "Schnellkorrektur…",
+  "lsp.no_actions": "Keine Code-Aktionen verfügbar.",
+  "lsp.no_server": "Kein Language-Server für diese Datei aktiv.",
+  "lsp.applied_edits": "Änderungen in {count} Datei(en) angewendet.",
+  "msg.formatting": "Formatiere…"
 }

@@ -1,6 +1,7 @@
 //! Re-indents a document: JSON, HTML and CSS in-process, other languages through
 //! the formatter installed on the machine (`rustfmt`, `gofmt`, ...).
 
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
@@ -22,7 +23,12 @@ const VOID_ELEMENTS: [&str; 14] = [
 
 /// Whether [`prettify`] knows how to format `language`.
 pub fn supports(language: Language) -> bool {
-    matches!(language, Language::Json | Language::Html | Language::Css) || !formatters(language).is_empty()
+    is_in_process(language) || !formatters(language).is_empty()
+}
+
+/// Whether `language` is formatted instantaneously in-process (no subprocess).
+pub fn is_in_process(language: Language) -> bool {
+    matches!(language, Language::Json | Language::Html | Language::Css)
 }
 
 /// External formatters for `language`, best first. Each reads the document
@@ -40,23 +46,74 @@ fn formatters(language: Language) -> &'static [&'static [&'static str]] {
 }
 
 /// The re-indented `text`, or why it could not be formatted.
+#[cfg(test)]
 pub fn prettify(language: Language, text: &str) -> Result<String, String> {
+    prettify_in(language, text, None)
+}
+
+/// Like [`prettify`], running external formatters with `cwd` as their working
+/// directory so project configs (`rustfmt.toml`, `.prettierrc`, `.clang-format`,
+/// `ruff.toml`) are discovered automatically.
+pub fn prettify_in(language: Language, text: &str, cwd: Option<&Path>) -> Result<String, String> {
     match language {
         Language::Json => json(text),
         Language::Html => Ok(html(text)),
         Language::Css => css(text),
-        _ => external(language, text),
+        _ => external(language, text, cwd),
     }
 }
 
+fn has_rustfmt_config(cwd: &Path) -> bool {
+    cwd.ancestors()
+        .any(|dir| dir.join("rustfmt.toml").is_file() || dir.join(".rustfmt.toml").is_file())
+}
+
+fn cargo_edition(cwd: &Path) -> Option<String> {
+    let cargo_toml = cwd.ancestors().find_map(|dir| {
+        let path = dir.join("Cargo.toml");
+        path.is_file().then_some(path)
+    })?;
+    let content = std::fs::read_to_string(cargo_toml).ok()?;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("edition") {
+            let rest = rest.trim_start();
+            if let Some(rest) = rest.strip_prefix('=') {
+                let val = rest.trim().trim_matches('"').trim_matches('\'');
+                if matches!(val, "2015" | "2018" | "2021" | "2024") {
+                    return Some(val.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Runs the first installed formatter for `language` over `text`.
-fn external(language: Language, text: &str) -> Result<String, String> {
+fn external(language: Language, text: &str, cwd: Option<&Path>) -> Result<String, String> {
+    if language == Language::Rust {
+        let edition_owned: Option<String>;
+        let argv: Vec<&str> = match cwd.filter(|d| d.is_dir()) {
+            Some(dir) if has_rustfmt_config(dir) => vec!["rustfmt"],
+            Some(dir) => {
+                edition_owned = cargo_edition(dir);
+                let ed = edition_owned.as_deref().unwrap_or("2024");
+                vec!["rustfmt", "--edition", ed]
+            }
+            None => vec!["rustfmt", "--edition", "2024"],
+        };
+        return match run_formatter(&argv, text, cwd) {
+            Err(RunError::NotInstalled) => Err("rustfmt not installed".to_owned()),
+            Err(RunError::Failed(message)) => Err(message),
+            Ok(out) => Ok(out),
+        };
+    }
     let candidates = formatters(language);
     if candidates.is_empty() {
         return Err("unsupported language".to_owned());
     }
     for argv in candidates {
-        match run_formatter(argv, text) {
+        match run_formatter(argv, text, cwd) {
             Err(RunError::NotInstalled) => continue,
             Err(RunError::Failed(message)) => return Err(message),
             Ok(out) => return Ok(out),
@@ -71,9 +128,12 @@ enum RunError {
     Failed(String),
 }
 
-fn run_formatter(argv: &[&str], text: &str) -> Result<String, RunError> {
+fn run_formatter(argv: &[&str], text: &str, cwd: Option<&Path>) -> Result<String, RunError> {
     let mut command = Command::new(argv[0]);
     command.args(&argv[1..]);
+    if let Some(dir) = cwd.filter(|d| d.is_dir()) {
+        command.current_dir(dir);
+    }
     let output = match process::run(command, Some(text.as_bytes()), EXTERNAL_TIMEOUT) {
         Ok(output) => output,
         Err(process::RunError::NotInstalled) => return Err(RunError::NotInstalled),
@@ -343,9 +403,7 @@ fn tokenize(text: &str) -> Vec<Token<'_>> {
             tokens.push(Token::Close(name));
             rest = &rest[end..];
         } else if RAW_ELEMENTS.contains(&name.as_str()) {
-            let lower = rest.to_ascii_lowercase();
-            let close = lower[end..]
-                .find(&format!("</{name}"))
+            let close = find_raw_close(&rest[end..], &name)
                 .map(|i| end + i)
                 .map(|i| i + tag_end(&rest[i..]))
                 .unwrap_or(rest.len());
@@ -357,6 +415,33 @@ fn tokenize(text: &str) -> Vec<Token<'_>> {
         }
     }
     tokens
+}
+
+/// Finds the byte offset of the closing tag `</name>` (ASCII case-insensitive)
+/// in `s`, requiring a tag boundary (whitespace, `>`, `/`, or end) after `name`.
+fn find_raw_close(s: &str, name: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let nbytes = name.as_bytes();
+    let needle_len = 2 + nbytes.len();
+    if bytes.len() < needle_len {
+        return None;
+    }
+    let mut i = 0;
+    while i + needle_len <= bytes.len() {
+        if bytes[i] == b'<'
+            && bytes[i + 1] == b'/'
+            && bytes[i + 2..i + needle_len].eq_ignore_ascii_case(nbytes)
+        {
+            let boundary = bytes
+                .get(i + needle_len)
+                .is_none_or(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/');
+            if boundary {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 /// One tag or text run per line, indented by nesting depth. Whitespace runs
@@ -502,5 +587,36 @@ mod tests {
         }
         let err = prettify(Language::Rust, "fn main( {").unwrap_err();
         assert!(err.starts_with("rustfmt:"), "{err}");
+    }
+
+    #[test]
+    fn test_html_raw_element_ignores_prefix_close_tag() {
+        let src = "<body><pre>a </preface> b</pre></body>";
+        let out = prettify(Language::Html, src).unwrap();
+        assert_eq!(out, "<body>\n  <pre>a </preface> b</pre>\n</body>\n");
+    }
+
+    #[test]
+    fn test_rustfmt_config_and_cargo_edition_detection() {
+        let dir = std::env::temp_dir().join(format!("rred_prettify_cfg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("src");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        assert!(!has_rustfmt_config(&sub));
+        assert_eq!(cargo_edition(&sub).as_deref(), Some("2021"));
+
+        std::fs::write(dir.join("rustfmt.toml"), "tab_spaces = 2\n").unwrap();
+        assert!(has_rustfmt_config(&sub));
+
+        if installed("rustfmt") {
+            let formatted = prettify_in(Language::Rust, "fn main(){let x=1;}", Some(&sub)).unwrap();
+            assert_eq!(formatted, "fn main() {\n  let x = 1;\n}\n");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

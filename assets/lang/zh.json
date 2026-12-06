@@ -42,7 +42,6 @@
   "search.query": "在文件夹中搜索",
   "search.run": "搜索",
   "search.no_folder": "请先打开文件夹再在文件中搜索。",
-  "search.searching": "正在搜索...",
   "search.summary": "在 {files} 个文件中找到 {count} 个结果",
   "search.limit": "显示前 {count} 个结果。",
   "goto.hint": "行号 (1-{max})",
@@ -142,7 +141,6 @@
   "msg.comment_unsupported": "此语言没有注释语法。",
   "msg.language_load_failed": "无法加载语言 {file}：{error}",
 
-  "about.title": "关于 Red Text Editor",
   "about.version": "版本 {version}",
   "about.description": "一款轻量的 VS Code 风格文本编辑器，使用 Rust 和 egui 构建。",
   "about.close": "关闭",
@@ -402,5 +400,11 @@
   "agent.context_unsaved": "请先保存文件：智能体需要路径来引用它。",
   "agent.context_too_large": "所选内容过大，无法附加（超过 256 KB）。",
   "problems.title": "问题",
-  "problems.empty": "工作区中未检测到问题。"
+  "problems.empty": "工作区中未检测到问题。",
+  "edit.rename_symbol": "重命名符号",
+  "edit.quick_fix": "快速修复…",
+  "lsp.no_actions": "没有可用的代码操作。",
+  "lsp.no_server": "此文件没有正在运行的语言服务器。",
+  "lsp.applied_edits": "已将更改应用到 {count} 个文件。",
+  "msg.formatting": "正在格式化…"
 }

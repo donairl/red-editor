@@ -15,6 +15,7 @@ pub fn label(ctx: &Context, shortcut: &KeyboardShortcut) -> String {
         .replace("CloseBracket", "]")
         .replace("Plus", "+")
         .replace("Minus", "-")
+        .replace("Period", ".")
 }
 
 const fn cmd(key: Key) -> KeyboardShortcut {
@@ -87,6 +88,8 @@ pub const FORMAT_DOCUMENT: KeyboardShortcut =
 pub const GOTO_SYMBOL: KeyboardShortcut = cmd(Key::R);
 pub const GOTO_DEFINITION: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::F12);
 pub const FIND_REFERENCES: KeyboardShortcut = KeyboardShortcut::new(Modifiers::SHIFT, Key::F12);
+pub const RENAME_SYMBOL: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::F2);
+pub const CODE_ACTION: KeyboardShortcut = cmd(Key::Period);
 pub const COMMAND_PALETTE: KeyboardShortcut = cmd_shift(Key::P);
 pub const QUICK_OPEN: KeyboardShortcut = cmd(Key::P);
 /// `Ctrl+0` returns the font to its default size.
@@ -142,6 +145,8 @@ pub enum ShortcutAction {
     NewConsole,
     /// Show or hide the Problems panel (LSP diagnostics).
     ToggleProblems,
+    /// Show or hide the Git Log panel (a menu and palette entry; no key).
+    ToggleGitLog,
     /// Show or hide the Agent panel.
     ToggleAgent,
     /// A new conversation with the agent (a Command Palette entry; no key).
@@ -158,6 +163,10 @@ pub enum ShortcutAction {
     GotoSymbol,
     GotoDefinition,
     FindReferences,
+    /// Rename the symbol under the caret via LSP (`F2`).
+    RenameSymbol,
+    /// Show LSP quick fixes / code actions at the caret (`Ctrl+.`).
+    CodeAction,
     MoveLineUp,
     MoveLineDown,
     CopyLineUp,
@@ -206,6 +215,8 @@ impl ShortcutAction {
             Find | Replace
                 | GotoLine
                 | GotoSymbol
+                | RenameSymbol
+                | CodeAction
                 | FindInFiles
                 | ToggleConsole
                 | NewConsole
@@ -266,6 +277,8 @@ impl ShortcutAction {
             GotoSymbol => GOTO_SYMBOL,
             GotoDefinition => GOTO_DEFINITION,
             FindReferences => FIND_REFERENCES,
+            RenameSymbol => RENAME_SYMBOL,
+            CodeAction => CODE_ACTION,
             MoveLineUp => MOVE_LINE_UP,
             MoveLineDown => MOVE_LINE_DOWN,
             CopyLineUp => COPY_LINE_UP,
@@ -283,7 +296,14 @@ impl ShortcutAction {
             ZoomReset => ZOOM_RESET,
             SplitEditor => SPLIT_EDITOR,
             OpenSettings => OPEN_SETTINGS,
-            SelectTheme(_) | FoldAll | UnfoldAll | DiffWithFile | AutoSave | NewAgentSession | NewFile => {
+            SelectTheme(_)
+            | FoldAll
+            | UnfoldAll
+            | DiffWithFile
+            | AutoSave
+            | NewAgentSession
+            | NewFile
+            | ToggleGitLog => {
                 return None;
             }
         })
@@ -302,6 +322,8 @@ impl ShortcutAction {
                 | GotoSymbol
                 | GotoDefinition
                 | FindReferences
+                | RenameSymbol
+                | CodeAction
                 | Prettify
                 | PrevHeading
                 | NextHeading
@@ -376,6 +398,8 @@ pub fn consume_shortcut(input: &mut egui::InputState) -> Option<ShortcutAction> 
         (REPLACE, Replace),
         (GOTO_SYMBOL, GotoSymbol),
         (GOTO_DEFINITION, GotoDefinition),
+        (RENAME_SYMBOL, RenameSymbol),
+        (CODE_ACTION, CodeAction),
         (QUICK_OPEN, QuickOpen),
         (ZOOM_IN, ZoomIn),
         (ZOOM_IN_SHIFTED, ZoomIn),
@@ -510,6 +534,12 @@ mod tests {
                 egui::Modifiers::SHIFT,
                 ShortcutAction::FindReferences,
             ),
+            (
+                egui::Key::F2,
+                egui::Modifiers::NONE,
+                ShortcutAction::RenameSymbol,
+            ),
+            (egui::Key::Period, ctrl, ShortcutAction::CodeAction),
             (egui::Key::Plus, ctrl, ShortcutAction::ZoomIn),
             // What a US layout reports for Ctrl+Shift+=.
             (egui::Key::Equals, ctrl, ShortcutAction::ZoomIn),
