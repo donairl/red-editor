@@ -119,6 +119,9 @@ pub(crate) struct FoldOutput {
     pub clicked_change: Option<usize>,
     /// Character index and pointer position while hovering over the text.
     pub hovered_char: Option<(usize, egui::Pos2)>,
+    /// True while a diagnostic tooltip is shown under the pointer, so the app
+    /// does not stack an overlapping hover tooltip on top of it.
+    pub showing_diag_tooltip: bool,
 }
 
 /// Keeps the caret of editor `id` out of the `hidden` ranges: one that
@@ -335,6 +338,9 @@ fn apply_auto_edit(
     settings: &EditorSettings,
 ) {
     if !ui.memory(|m| m.has_focus(id)) {
+        return;
+    }
+    if !ui.input(|i| i.events.iter().any(auto_edit::is_relevant_event)) {
         return;
     }
     let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) else {
@@ -677,12 +683,15 @@ fn render_editor_inner(
                 egui::Rect::from_min_max(a.min, b.max).translate(output.galley_pos.to_vec2())
             })
         };
-        if let Some(rect) = request.highlight.and_then(span) {
-            ui.painter().rect_filled(
-                rect,
-                egui::CornerRadius::same(2),
-                egui::Color32::from_rgba_unmultiplied(255, 200, 0, 90),
-            );
+        let galley_offset = output.galley_pos.to_vec2();
+        if let Some(range) = request.highlight {
+            for rect in selection_rects(&output.galley, range) {
+                ui.painter().rect_filled(
+                    rect.translate(galley_offset),
+                    egui::CornerRadius::same(2),
+                    egui::Color32::from_rgba_unmultiplied(255, 200, 0, 90),
+                );
+            }
         }
         // The bracket at this frame's caret and its partner, boxed as in VS
         // Code. Only for a caret in a focused editor, and not in a document
@@ -712,24 +721,72 @@ fn render_editor_inner(
             }
         }
         if !request.diagnostics.is_empty() {
-            let len = text.chars().count();
             let pointer = ui.input(|i| i.pointer.hover_pos());
+            let clip = ui.clip_rect();
             let mut hovered_msgs: Vec<&str> = Vec::new();
-            for diag in &request.diagnostics {
-                let a = crate::lsp::pos_to_char(text, diag.start_line, diag.start_col).min(len);
-                let mut b = crate::lsp::pos_to_char(text, diag.end_line, diag.end_col).min(len);
-                if b <= a {
-                    b = (a + 1).min(len);
+            // Precompute byte & char start of each line once: O(N) total instead
+            // of O(D * N) scanning from index 0 per diagnostic.
+            let mut line_starts: Vec<(usize, usize)> = vec![(0, 0)];
+            let mut ch_idx = 0usize;
+            for (byte_idx, ch) in text.char_indices() {
+                ch_idx += 1;
+                if ch == '\n' {
+                    line_starts.push((byte_idx + 1, ch_idx));
                 }
-                if let Some(rect) = span((a, b)) {
-                    let color = diagnostic_color(diag.severity);
-                    paint_squiggle(ui.painter(), rect, color);
-                    if pointer.is_some_and(|p| rect.expand(2.0).contains(p)) && !diag.message.is_empty() {
-                        hovered_msgs.push(&diag.message);
+            }
+            let total_chars = ch_idx;
+            let pos_char = |line: u32, utf16_col: u32| -> usize {
+                let Some(&(byte_start, char_start)) = line_starts.get(line as usize) else {
+                    return total_chars;
+                };
+                let mut utf16 = 0u32;
+                let mut c = char_start;
+                for ch in text[byte_start..].chars() {
+                    if ch == '\n' || ch == '\r' || utf16 >= utf16_col {
+                        break;
                     }
+                    utf16 += ch.len_utf16() as u32;
+                    c += 1;
+                }
+                c
+            };
+            for diag in request.diagnostics.iter() {
+                let a = pos_char(diag.start_line, diag.start_col).min(total_chars);
+                let b = pos_char(diag.end_line, diag.end_col).min(total_chars);
+                let color = diagnostic_color(diag.severity);
+                let rects: Vec<egui::Rect> = if b > a {
+                    selection_rects(&output.galley, (a, b))
+                        .into_iter()
+                        .map(|r| r.translate(galley_offset))
+                        .collect()
+                } else {
+                    // Zero-width or EOL diagnostic (e.g. missing `;`): draw a
+                    // short underline right at cursor `a` without crossing `\n`.
+                    let mut r = output
+                        .galley
+                        .pos_from_cursor(egui::text::CCursor::new(a))
+                        .translate(galley_offset);
+                    if r.width() < 6.0 {
+                        r.max.x = r.min.x + 6.0;
+                    }
+                    vec![r]
+                };
+                let mut hit = false;
+                for rect in rects {
+                    if !rect.intersects(clip) {
+                        continue;
+                    }
+                    paint_squiggle(ui.painter(), rect, color);
+                    if !hit && pointer.is_some_and(|p| rect.expand(2.0).contains(p)) {
+                        hit = true;
+                    }
+                }
+                if hit && !diag.message.is_empty() {
+                    hovered_msgs.push(&diag.message);
                 }
             }
             if !hovered_msgs.is_empty() {
+                folds.showing_diag_tooltip = true;
                 egui::Tooltip::always_open(
                     ui.ctx().clone(),
                     ui.layer_id(),
@@ -743,8 +800,23 @@ fn render_editor_inner(
                 });
             }
         }
-        if let Some(rect) = request.reveal.and_then(span) {
-            ui.scroll_to_rect(rect, None);
+        if let Some((start, end)) = request.reveal {
+            let target_rect = if end > start {
+                selection_rects(&output.galley, (start, end))
+                    .into_iter()
+                    .next()
+                    .map(|r| r.translate(galley_offset))
+            } else {
+                Some(
+                    output
+                        .galley
+                        .pos_from_cursor(egui::text::CCursor::new(start))
+                        .translate(galley_offset),
+                )
+            };
+            if let Some(rect) = target_rect {
+                ui.scroll_to_rect(rect, None);
+            }
         }
         if output.response.hovered()
             && let Some(pointer) = ui.input(|i| i.pointer.hover_pos())
@@ -811,7 +883,8 @@ fn overview_ruler_ticks(
     let total = gutter::line_count(text).max(1);
     let mut ticks = Vec::new();
     if !changes.is_empty() {
-        for line in 0..total {
+        // `LineMarks::get` is 1-based; convert to 0-based tick indices.
+        for line in 1..=total {
             if let Some(mark) = changes.get(line) {
                 let color = match mark {
                     Mark::Added => egui::Color32::from_rgb(0x4e, 0xc9, 0x70),
@@ -820,15 +893,16 @@ fn overview_ruler_ticks(
                         egui::Color32::from_rgb(0xf1, 0x4c, 0x4c)
                     }
                 };
-                ticks.push((line, color));
+                ticks.push((line - 1, color));
             }
         }
     }
+    // `Bookmarks::lines` is 1-based; convert to 0-based tick indices.
     for line in bookmarks.lines() {
-        ticks.push((line, egui::Color32::from_rgb(0x56, 0x9c, 0xd6)));
+        ticks.push((line.saturating_sub(1), egui::Color32::from_rgb(0x56, 0x9c, 0xd6)));
     }
     if let Some((start, _)) = highlight {
-        let line = text.chars().take(start).filter(|&c| c == '\n').count();
+        let line = find::line_col(text, start).0.saturating_sub(1);
         ticks.push((line, egui::Color32::from_rgb(0xea, 0x9d, 0x34)));
     }
     for diag in diagnostics {
@@ -852,9 +926,11 @@ fn paint_overview_ruler(
     if ticks.is_empty() || rect.height() <= 0.0 {
         return;
     }
-    let total = gutter::line_count(text).max(1) as f32;
+    let total_lines = gutter::line_count(text).max(1);
+    let total = total_lines as f32;
     let x = rect.right() - 5.0;
     for (line, color) in ticks {
+        let line = line.min(total_lines - 1);
         let y = rect.top() + ((line as f32 + 0.5) / total) * rect.height();
         painter.rect_filled(
             egui::Rect::from_min_size(egui::pos2(x, y - 1.0), egui::vec2(4.0, 2.0)),
@@ -1611,12 +1687,16 @@ mod tests {
 
     #[test]
     fn test_overview_ruler_ticks_collects_changes_bookmarks_and_highlight() {
-        let text = "a\nb\nc\nd\n";
+        let text = "a\nb\nc\nd";
         let mut bookmarks = Bookmarks::default();
-        bookmarks.toggle(1, text);
-        let changes = crate::line_diff::marks("a\nb\nc\nd\n", "a\nx\nc\nd\n");
+        // Bookmarks and LineMarks are 1-based; line 4 is the last line (0-based 3).
+        bookmarks.toggle(4, text);
+        let changes = crate::line_diff::marks("a\nb\nc\nd", "a\nx\nc\ny");
         let ticks = overview_ruler_ticks(text, &bookmarks, &changes, Some((4, 5)), &[]);
+        // Modified line 2 -> 0-based 1; modified last line 4 -> 0-based 3;
+        // bookmark line 4 -> 0-based 3; highlight char 4 ('c') -> 0-based 2.
         assert!(ticks.iter().any(|&(line, _)| line == 1));
         assert!(ticks.iter().any(|&(line, _)| line == 2));
+        assert_eq!(ticks.iter().filter(|&&(line, _)| line == 3).count(), 2);
     }
 }

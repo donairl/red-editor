@@ -286,7 +286,7 @@ impl TextEditorApp {
         let unsaved = self.agent_unsaved_paths();
         let (picker_items, indexing) = self.picker_items(&ctx);
         let i18n = &self.i18n;
-        let AgentPanel { client, start_error, input, show_log, markdown, edits: _, chips, picker, note, restart_in_new_folder: _, prompt_history: _, history_cursor: _, history_draft: _ } =
+        let AgentPanel { client, start_error, input, show_log, markdown, edits: _, chips, picker, note, restart_in_new_folder: _, prompt_history: _, history_cursor, history_draft: _ } =
             &mut self.agent;
         egui::Panel::right("agent_panel")
             .resizable(true)
@@ -436,9 +436,12 @@ impl TextEditorApp {
                                         .desired_width(f32::INFINITY),
                                 );
                                 // Typing `@` (at the start or after a space) opens the
-                                // picker instead.
-                                if response.changed() && take_trailing_at(input) {
-                                    clicks.open_picker = true;
+                                // picker instead. Any manual edit exits history browsing.
+                                if response.changed() {
+                                    *history_cursor = None;
+                                    if take_trailing_at(input) {
+                                        clicks.open_picker = true;
+                                    }
                                 }
                                 ui.add_space(4.0);
                                 ui.horizontal(|ui| {
@@ -466,20 +469,22 @@ impl TextEditorApp {
                                             .iter()
                                             .find(|m| m.id == current_id)
                                             .map_or(current_id, |m| m.name.as_str());
-                                        egui::ComboBox::from_id_salt("agent_mode")
-                                            .selected_text(current_name)
-                                            .show_ui(ui, |ui| {
-                                                for mode in &client.modes {
-                                                    let selected = mode.id == current_id;
-                                                    let mut resp = ui.selectable_label(selected, &mode.name);
-                                                    if let Some(desc) = &mode.description {
-                                                        resp = resp.on_hover_text(desc);
+                                        ui.add_enabled_ui(client.phase == Phase::Ready, |ui| {
+                                            egui::ComboBox::from_id_salt("agent_mode")
+                                                .selected_text(current_name)
+                                                .show_ui(ui, |ui| {
+                                                    for mode in &client.modes {
+                                                        let selected = mode.id == current_id;
+                                                        let mut resp = ui.selectable_label(selected, &mode.name);
+                                                        if let Some(desc) = &mode.description {
+                                                            resp = resp.on_hover_text(desc);
+                                                        }
+                                                        if resp.clicked() && !selected {
+                                                            clicks.set_mode = Some(mode.id.clone());
+                                                        }
                                                     }
-                                                    if resp.clicked() && !selected {
-                                                        clicks.set_mode = Some(mode.id.clone());
-                                                    }
-                                                }
-                                            });
+                                                });
+                                        });
                                     }
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         if client.phase == Phase::Prompting {
@@ -596,7 +601,9 @@ impl TextEditorApp {
             self.agent.step_history(older);
         }
         if let Some(cmd) = clicks.insert_command {
-            self.agent.input = format!("/{cmd} {}", self.agent.input.trim_start());
+            let name = cmd.trim_start_matches('/');
+            self.agent.history_cursor = None;
+            self.agent.input = format!("/{name} {}", self.agent.input.trim_start());
             ctx.memory_mut(|m| m.request_focus(input_id()));
         }
         if let Some(client) = &mut self.agent.client {

@@ -50,6 +50,7 @@ pub const MARKDOWN_PREVIEW: KeyboardShortcut = cmd_shift(Key::V);
 pub const TOGGLE_CONSOLE: KeyboardShortcut = cmd(Key::Backtick);
 /// A second terminal tab beside the first one.
 pub const NEW_CONSOLE: KeyboardShortcut = cmd_shift(Key::Backtick);
+pub const TOGGLE_PROBLEMS: KeyboardShortcut = cmd_shift(Key::M);
 pub const TOGGLE_AGENT: KeyboardShortcut = cmd_shift(Key::A);
 pub const ADD_SELECTION_TO_AGENT: KeyboardShortcut = cmd_shift(Key::L);
 pub const FIND: KeyboardShortcut = cmd(Key::F);
@@ -139,6 +140,8 @@ pub enum ShortcutAction {
     ToggleConsole,
     /// Open another terminal tab in the Console panel.
     NewConsole,
+    /// Show or hide the Problems panel (LSP diagnostics).
+    ToggleProblems,
     /// Show or hide the Agent panel.
     ToggleAgent,
     /// A new conversation with the agent (a Command Palette entry; no key).
@@ -250,6 +253,7 @@ impl ShortcutAction {
             MarkdownPreview => MARKDOWN_PREVIEW,
             ToggleConsole => TOGGLE_CONSOLE,
             NewConsole => NEW_CONSOLE,
+            ToggleProblems => TOGGLE_PROBLEMS,
             ToggleAgent => TOGGLE_AGENT,
             AddSelectionToAgent => ADD_SELECTION_TO_AGENT,
             FindInFiles => FIND_IN_FILES,
@@ -347,6 +351,7 @@ pub fn consume_shortcut(input: &mut egui::InputState) -> Option<ShortcutAction> 
         (UNFOLD_SHIFTED, Unfold),
         (MARKDOWN_PREVIEW, MarkdownPreview),
         (NEW_CONSOLE, NewConsole),
+        (TOGGLE_PROBLEMS, ToggleProblems),
         (TOGGLE_AGENT, ToggleAgent),
         (ADD_SELECTION_TO_AGENT, AddSelectionToAgent),
         (TOGGLE_CONSOLE, ToggleConsole),

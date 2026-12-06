@@ -53,7 +53,7 @@ impl TextEditorApp {
             }
 
             let (errors, warnings) = self.lsp.counts();
-            if errors > 0 || warnings > 0 || self.show_problems {
+            if errors > 0 || warnings > 0 || self.lsp.has_any_diagnostics() || self.show_problems {
                 ui.separator();
                 let text = format!("✕ {errors}  ⚠ {warnings}");
                 let color = if errors > 0 {

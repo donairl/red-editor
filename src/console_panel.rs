@@ -124,7 +124,7 @@ impl TextEditorApp {
                         let shells = terminal::available_shells();
                         if !shells.is_empty() {
                             ui.menu_button("▾", |ui| {
-                                for shell in shells {
+                                for &shell in shells {
                                     if ui.button(shell).clicked() {
                                         pick_shell = Some(shell);
                                         ui.close();

@@ -144,6 +144,7 @@ pub const COMMANDS: &[Command] = &[
     command("view.markdown_preview", ShortcutAction::MarkdownPreview),
     command("view.console", ShortcutAction::ToggleConsole),
     command("view.new_console", ShortcutAction::NewConsole),
+    command("problems.title", ShortcutAction::ToggleProblems),
     command("view.agent", ShortcutAction::ToggleAgent),
     command("agent.new_session", ShortcutAction::NewAgentSession),
     command("agent.add_selection", ShortcutAction::AddSelectionToAgent),

@@ -226,6 +226,7 @@ const STDERR_LINES: usize = 200;
 pub struct AgentProcess {
     child: Child,
     stderr: Arc<Mutex<VecDeque<String>>>,
+    reaped: bool,
 }
 
 impl AgentProcess {
@@ -264,7 +265,7 @@ impl AgentProcess {
         let stderr = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_LINES)));
         let sink = Arc::clone(&stderr);
         // Owned from here on, so every early return below kills the child.
-        let process = AgentProcess { child, stderr };
+        let process = AgentProcess { child, stderr, reaped: false };
         thread::Builder::new()
             .name("acp-stderr".to_owned())
             .spawn(move || {
@@ -292,26 +293,82 @@ impl AgentProcess {
     /// `Some(code)` once the process has ended (`code` is `None` when a
     /// signal ended it); `None` while it runs. Never blocks.
     pub fn try_exit(&mut self) -> Option<Option<i32>> {
-        self.child.try_wait().ok().flatten().map(|status| status.code())
+        if self.reaped {
+            return None;
+        }
+        let status = self.child.try_wait().ok().flatten()?;
+        self.reaped = true;
+        Some(status.code())
     }
 
 }
 
 impl Drop for AgentProcess {
-    /// Kills the agent and everything it started, then reaps it. On Unix
-    /// the group is killed even when the child itself has already ended
-    /// (`npx` gone, its node agent still running). On Windows the tree can
-    /// only be found while the child runs.
+    /// Kills the agent and everything it started, then reaps it. Never signals
+    /// a process group after the child has already been reaped (avoids PID reuse).
     fn drop(&mut self) {
-        #[cfg(unix)]
-        kill_tree(self.child.id());
-        #[cfg(windows)]
-        if self.child.try_wait().ok().flatten().is_none() {
+        if !self.reaped {
+            #[cfg(unix)]
             kill_tree(self.child.id());
+            #[cfg(windows)]
+            if self.child.try_wait().ok().flatten().is_none() {
+                kill_tree(self.child.id());
+            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.reaped = true;
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
+}
+
+/// Resolves a bare or extensionless program name against `PATH` and `PATHEXT`
+/// (needed on Windows so `npx` finds `npx.cmd`).
+#[allow(dead_code)]
+fn resolve_program_with(
+    program: &str,
+    path_env: Option<&OsStr>,
+    pathext_env: Option<&OsStr>,
+) -> PathBuf {
+    let path = Path::new(program);
+    let pathext = pathext_env
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(".COM;.EXE;.BAT;.CMD");
+    let exts: Vec<&str> = pathext.split(';').filter(|e| !e.is_empty()).collect();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let dotted = format!(".{ext}");
+        if exts.iter().any(|e| e.eq_ignore_ascii_case(&dotted)) {
+            return path.to_path_buf();
+        }
+    }
+    if path.components().count() > 1 {
+        if path.is_file() {
+            return path.to_path_buf();
+        }
+        for ext in &exts {
+            for suffix in [*ext, ext.to_ascii_lowercase().as_str()] {
+                let candidate = PathBuf::from(format!("{program}{suffix}"));
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+        return path.to_path_buf();
+    }
+    let Some(path_env) = path_env else {
+        return path.to_path_buf();
+    };
+    for dir in std::env::split_paths(path_env).filter(|d| !d.as_os_str().is_empty()) {
+        for ext in &exts {
+            for suffix in [*ext, ext.to_ascii_lowercase().as_str()] {
+                let candidate = dir.join(format!("{program}{suffix}"));
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+    }
+    path.to_path_buf()
 }
 
 /// The process group `pid` leads (Unix; the child was started with
@@ -499,37 +556,4 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
-
-/// Resolves a bare program name against `PATH` and `PATHEXT` (needed on
-/// Windows so `npx` finds `npx.cmd`).
-#[allow(dead_code)]
-fn resolve_program_with(
-    program: &str,
-    path_env: Option<&OsStr>,
-    pathext_env: Option<&OsStr>,
-) -> PathBuf {
-    let path = Path::new(program);
-    if path.extension().is_some() || path.components().count() > 1 {
-        return path.to_path_buf();
-    }
-    let Some(path_env) = path_env else {
-        return path.to_path_buf();
-    };
-    let pathext = pathext_env
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(".COM;.EXE;.BAT;.CMD");
-    let exts: Vec<&str> = pathext.split(';').filter(|e| !e.is_empty()).collect();
-    for dir in std::env::split_paths(path_env) {
-        for ext in &exts {
-            for suffix in [*ext, ext.to_ascii_lowercase().as_str()] {
-                let candidate = dir.join(format!("{program}{suffix}"));
-                if candidate.is_file() {
-                    return candidate;
-                }
-            }
-        }
-    }
-    path.to_path_buf()
 }

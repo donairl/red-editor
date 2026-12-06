@@ -70,13 +70,13 @@ pub struct SlashCommand {
     pub description: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Pending {
     Initialize,
     Authenticate,
     NewSession,
     Prompt,
-    SetMode,
+    SetMode(Option<String>),
 }
 
 pub struct Client {
@@ -224,8 +224,10 @@ impl Client {
             return;
         }
         self.cancel();
-        // The old turn's answer, when it comes, belongs to nobody.
-        self.pending.retain(|_, pending| *pending != Pending::Prompt);
+        // The old turn's and mode's answers, when they come, belong to nobody.
+        self.pending
+            .retain(|_, pending| !matches!(pending, Pending::Prompt | Pending::SetMode(_)));
+        self.fs_queue.clear();
         self.transcript = Transcript::default();
         self.modes.clear();
         self.current_mode = None;
@@ -237,9 +239,9 @@ impl Client {
     /// Switches the active session mode (`session/set_mode`).
     pub fn set_mode(&mut self, mode_id: &str, now: Instant) {
         let Some(session_id) = &self.session_id else { return };
-        self.current_mode = Some(mode_id.to_owned());
+        let previous = self.current_mode.replace(mode_id.to_owned());
         let request = SetSessionModeRequest::new(session_id.clone(), mode_id.to_owned());
-        self.send(Pending::SetMode, "session/set_mode", params(request), now);
+        self.send(Pending::SetMode(previous), "session/set_mode", params(request), now);
     }
 
     /// Answers a pending permission card with one of its options. Does
@@ -311,8 +313,9 @@ impl Client {
 
     fn send(&mut self, pending: Pending, method: &'static str, params: Value, now: Instant) {
         let id = self.conn.request(method, params);
+        let is_setup = matches!(pending, Pending::Initialize | Pending::NewSession);
         self.pending.insert(id, pending);
-        if matches!(pending, Pending::Initialize | Pending::NewSession) {
+        if is_setup {
             self.deadline = Some((now + SETUP_TIMEOUT, method));
         }
     }
@@ -337,12 +340,13 @@ impl Client {
         self.pending.clear();
         self.fs_queue.clear();
         self.terminals.kill_all();
+        self.process = None;
         self.deadline = None;
     }
 
     fn on_response(&mut self, id: u64, result: Result<Value, RpcError>, now: Instant) {
         let Some(kind) = self.pending.remove(&id) else { return };
-        if kind != Pending::Prompt {
+        if matches!(kind, Pending::Initialize | Pending::NewSession) {
             self.deadline = None;
         }
         if self.is_finished() {
@@ -361,6 +365,10 @@ impl Client {
                         self.cancel_permissions(true);
                         self.transcript.notice(Notice::Error(error.message));
                         self.phase = Phase::Ready;
+                    }
+                    Pending::SetMode(previous) => {
+                        self.current_mode = previous;
+                        self.transcript.notice(Notice::Error(error.message));
                     }
                     // A failed sign-in (browser closed, wrong account): let
                     // the user try again.
@@ -395,7 +403,7 @@ impl Client {
                 }
                 Err(error) => self.fail(format!("unreadable session/new answer: {error}")),
             },
-            Pending::SetMode => {}
+            Pending::SetMode(_) => {}
             Pending::Prompt => {
                 // A request left open when the turn ended can no longer be
                 // granted.
@@ -533,6 +541,14 @@ impl Client {
             self.cancel_permissions(true);
             self.transcript.notice(Notice::Error(error.message));
             self.phase = Phase::Ready;
+        } else if self.phase == Phase::Authenticating {
+            self.pending.retain(|_, pending| *pending != Pending::Authenticate);
+            if !self.auth_methods.is_empty() {
+                self.transcript.notice(Notice::Error(error.message));
+                self.phase = Phase::NeedsAuth(self.auth_methods.clone());
+            } else {
+                self.fail(error.message);
+            }
         } else if self.deadline.is_some() {
             self.fail(error.message);
         }

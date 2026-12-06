@@ -286,6 +286,21 @@ pub fn outdent(text: &str, selection: Range, unit: &str) -> Option<Edit> {
     Some(Edit { text: out, selection: (shift(a), shift(b)) })
 }
 
+/// Quick check for whether a frame event could trigger auto-edit; allows
+/// callers to skip scanning or cloning the document on idle frames.
+pub fn is_relevant_event(event: &egui::Event) -> bool {
+    matches!(
+        event,
+        egui::Event::Text(_)
+            | egui::Event::Ime(egui::ImeEvent::Commit(_))
+            | egui::Event::Key {
+                key: egui::Key::Enter | egui::Key::Backspace | egui::Key::Tab,
+                pressed: true,
+                ..
+            }
+    )
+}
+
 /// Runs one frame's typing through the rules above. When any of `events`
 /// is special — Enter, or a one-char `Text` or a Backspace that a rule
 /// changes — every `Text`, Enter and Backspace event is applied in order
@@ -299,6 +314,9 @@ pub fn apply_events(
     language: Language,
     settings: &EditorSettings,
 ) -> Option<(Edit, Vec<usize>)> {
+    if !events.iter().any(is_relevant_event) {
+        return None;
+    }
     // While an input method composes, its preedit text is not in the
     // document yet: leave the frame to `TextEdit`. An empty preedit only
     // marks the end of a composition; fcitx and ibus wrap plain typing in it.

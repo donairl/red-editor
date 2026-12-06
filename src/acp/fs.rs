@@ -137,11 +137,17 @@ pub fn slice_lines(text: &str, line: Option<u32>, limit: Option<u32>) -> String 
 }
 
 fn read(root: &Path, buffers: &dyn Buffers, request: &ReadTextFileRequest) -> Result<Value, RpcError> {
-    let path = resolve(root, &request.path, false)?;
+    let path = resolve(root, &request.path, true)?;
     let text = match buffers.text(&path) {
         Some(text) => text,
         None => {
-            let meta = std::fs::metadata(&path).map_err(|e| error(INTERNAL, format!("{}: {e}", path.display())))?;
+            let meta = match std::fs::metadata(&path) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(error(NOT_FOUND, format!("file not found: {}", path.display())));
+                }
+                Err(e) => return Err(error(INTERNAL, format!("{}: {e}", path.display()))),
+            };
             if !meta.is_file() {
                 return Err(error(INVALID_PARAMS, format!("not a file: {}", path.display())));
             }
@@ -246,7 +252,7 @@ pub mod tests {
         assert_eq!(code(read_req(Path::new("rel.txt"), None, None)), INVALID_PARAMS);
         assert_eq!(code(read_req(&root.join("missing.txt"), None, None)), NOT_FOUND);
         assert_eq!(code(read_req(&other.join("secret.txt"), None, None)), INVALID_PARAMS);
-        assert_eq!(code(read_req(&root.join("../secret.txt"), None, None)), NOT_FOUND);
+        assert_eq!(code(read_req(&root.join("../secret.txt"), None, None)), INVALID_PARAMS);
         assert_eq!(
             code(read_req(&root.join("..").join(other.file_name().unwrap()).join("secret.txt"), None, None)),
             INVALID_PARAMS
@@ -320,6 +326,21 @@ pub mod tests {
         let err = handle(&root, &mut buffers, &write).0.unwrap_err();
         assert_eq!(err.code, INVALID_PARAMS);
         assert!(buffers.open.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_read_finds_unsaved_new_file_written_in_buffer() {
+        let root = temp_dir("read_unsaved_new");
+        let new_file = root.join("fresh.rs");
+        let mut buffers = MemBuffers::default();
+        let write = FsCall::Write(WriteTextFileRequest::new("s1", new_file.clone(), "fn fresh() {}\n"));
+        assert!(handle(&root, &mut buffers, &write).0.is_ok());
+        assert!(!new_file.exists());
+
+        let read = FsCall::Read(ReadTextFileRequest::new("s1", new_file));
+        let val = handle(&root, &mut buffers, &read).0.unwrap();
+        assert_eq!(val["content"], "fn fresh() {}\n");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -13,7 +13,9 @@ impl TextEditorApp {
     pub fn open_lsp_location(&mut self, path: PathBuf, line: u32, col: u32) {
         self.open_file_in_tab(path.clone());
         if self.active_tab().current_path.as_ref() == Some(&path) {
-            let char_idx = lsp::pos_to_char(&self.active_tab().text_content, line, col);
+            let tab = self.active_tab_mut();
+            let char_idx = lsp::pos_to_char(&tab.text_content, line, col);
+            tab.folds.reveal_line(&tab.text_content, line as usize);
             self.git_graph = None;
             self.diff_view = None;
             self.editor_request.focus = true;
@@ -69,11 +71,17 @@ impl TextEditorApp {
                                     ("ℹ", egui::Color32::from_rgb(0x37, 0x94, 0xff))
                                 }
                             };
-                            let loc = format!("Ln {}, Col {}", diag.start_line + 1, diag.start_col + 1);
+                            let line_s = diag.start_line.saturating_add(1).to_string();
+                            let col_s = diag.start_col.saturating_add(1).to_string();
+                            let loc = self.i18n.tf("status.position", &[("line", &line_s), ("col", &col_s)]);
+                            let first_line = diag.message.lines().next().unwrap_or("");
                             let row = ui.horizontal(|ui| {
                                 ui.add_space(12.0);
                                 ui.colored_label(color, icon);
-                                let btn = ui.button(&diag.message);
+                                let mut btn = ui.button(first_line);
+                                if diag.message.contains('\n') {
+                                    btn = btn.on_hover_text(&diag.message);
+                                }
                                 ui.weak(&loc);
                                 btn
                             });

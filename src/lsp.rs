@@ -9,6 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -100,30 +101,59 @@ pub fn server_for_language(language: Language) -> Option<ServerSpec> {
     }
 }
 
-/// Converts a filesystem path to a `file://` URI.
+/// Maximum JSON-RPC message payload accepted from an LSP server (64 MiB).
+const MAX_LSP_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum consecutive crashes before stopping automatic server restarts.
+const MAX_SERVER_CRASHES: u32 = 3;
+
+/// Converts a filesystem path to an RFC 3986 percent-encoded `file://` URI.
 pub fn path_to_uri(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace('\\', "/");
-    let mut encoded = String::with_capacity(raw.len() + 8);
-    encoded.push_str("file://");
-    if !raw.starts_with('/') {
-        encoded.push('/');
-    }
-    for byte in raw.bytes() {
-        match byte {
-            b' ' => encoded.push_str("%20"),
-            b'#' => encoded.push_str("%23"),
-            b'?' => encoded.push_str("%3F"),
-            b'%' => encoded.push_str("%25"),
-            b => encoded.push(b as char),
+    let raw = path.to_string_lossy();
+    let normalized = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!("//{}", unc.replace('\\', "/"))
+    } else if let Some(verbatim) = raw.strip_prefix(r"\\?\") {
+        verbatim.replace('\\', "/")
+    } else {
+        raw.replace('\\', "/")
+    };
+    let mut encoded = String::with_capacity(normalized.len() + 8);
+    if let Some(unc) = normalized.strip_prefix("//") {
+        encoded.push_str("file://");
+        percent_encode_uri_path(unc, &mut encoded);
+    } else {
+        encoded.push_str("file://");
+        if !normalized.starts_with('/') {
+            encoded.push('/');
         }
+        percent_encode_uri_path(&normalized, &mut encoded);
     }
     encoded
+}
+
+fn percent_encode_uri_path(path: &str, out: &mut String) {
+    use std::fmt::Write as _;
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/' | b':') {
+            out.push(byte as char);
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
 }
 
 /// Converts a `file://` URI back to a filesystem path.
 pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
-    let decoded = percent_decode(rest);
+    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+    let rest = if let Some(after) = rest.strip_prefix("localhost/") {
+        format!("/{after}")
+    } else if !rest.starts_with('/') {
+        // UNC authority: `file://server/share/...` -> `//server/share/...`
+        format!("//{rest}")
+    } else {
+        rest.to_owned()
+    };
+    let decoded = percent_decode(&rest);
     // Windows drive URIs start with `/C:/...` -> strip leading `/` before drive letter.
     let bytes = decoded.as_bytes();
     let trimmed = if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
@@ -171,7 +201,7 @@ pub fn pos_to_char(text: &str, line: u32, utf16_col: u32) -> usize {
     }
     let mut utf16 = 0u32;
     while let Some(&ch) = it.peek() {
-        if ch == '\n' || utf16 >= utf16_col {
+        if ch == '\n' || ch == '\r' || utf16 >= utf16_col {
             break;
         }
         utf16 += ch.len_utf16() as u32;
@@ -220,6 +250,9 @@ pub fn read_message(reader: &mut BufReader<impl Read>) -> io::Result<Option<Valu
     let Some(len) = content_length else {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "missing Content-Length"));
     };
+    if len > MAX_LSP_MESSAGE_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "LSP message exceeds size limit"));
+    }
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf)?;
     let value: Value = serde_json::from_slice(&buf)
@@ -250,7 +283,6 @@ struct ServerEntry {
     child: Child,
     outgoing: Sender<Value>,
     incoming: Receiver<Incoming>,
-    next_id: u64,
     ready: bool,
     pending: HashMap<u64, PendingKind>,
     queued_notifications: Vec<(&'static str, Value)>,
@@ -258,13 +290,14 @@ struct ServerEntry {
 
 impl Drop for ServerEntry {
     fn drop(&mut self) {
+        let _ = self.outgoing.send(json!({ "jsonrpc": "2.0", "method": "exit" }));
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
 
 impl ServerEntry {
-    fn spawn(spec: ServerSpec, root: &Path, waker: Waker) -> io::Result<Self> {
+    fn spawn(spec: ServerSpec, root: &Path, init_id: u64, waker: Waker) -> io::Result<Self> {
         let mut cmd = Command::new(spec.program);
         cmd.args(spec.args)
             .current_dir(root)
@@ -273,13 +306,19 @@ impl ServerEntry {
             .stderr(Stdio::null());
         crate::process::hide_console(&mut cmd);
         let mut child = cmd.spawn()?;
-        let stdin = child.stdin.take().ok_or_else(|| io::Error::other("missing stdin"))?;
-        let stdout = child.stdout.take().ok_or_else(|| io::Error::other("missing stdout"))?;
+        let (stdin, stdout) = match (child.stdin.take(), child.stdout.take()) {
+            (Some(stdin), Some(stdout)) => (stdin, stdout),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(io::Error::other("missing stdio pipes"));
+            }
+        };
 
         let (out_tx, out_rx) = mpsc::channel::<Value>();
         let (in_tx, in_rx) = mpsc::channel::<Incoming>();
 
-        thread::Builder::new()
+        if let Err(err) = thread::Builder::new()
             .name(format!("lsp-writer-{}", spec.program))
             .spawn(move || {
                 let mut writer = io::BufWriter::new(stdin);
@@ -288,32 +327,36 @@ impl ServerEntry {
                         break;
                     }
                 }
-            })?;
+            })
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
 
-        thread::Builder::new()
+        if let Err(err) = thread::Builder::new()
             .name(format!("lsp-reader-{}", spec.program))
             .spawn(move || {
                 let mut reader = BufReader::new(stdout);
-                loop {
-                    match read_message(&mut reader) {
-                        Ok(Some(msg)) => {
-                            if in_tx.send(Incoming::Message(msg)).is_err() {
-                                return;
-                            }
-                            waker();
-                        }
-                        Ok(None) | Err(_) => break,
+                while let Ok(Some(msg)) = read_message(&mut reader) {
+                    if in_tx.send(Incoming::Message(msg)).is_err() {
+                        return;
                     }
+                    waker();
                 }
                 let _ = in_tx.send(Incoming::Closed);
                 waker();
-            })?;
+            })
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
 
         let mut entry = Self {
             child,
             outgoing: out_tx,
             incoming: in_rx,
-            next_id: 1,
             ready: false,
             pending: HashMap::new(),
             queued_notifications: Vec::new(),
@@ -331,13 +374,11 @@ impl ServerEntry {
                 }
             }
         });
-        entry.send_request(PendingKind::Initialize, "initialize", init_params);
+        entry.send_request(init_id, PendingKind::Initialize, "initialize", init_params);
         Ok(entry)
     }
 
-    fn send_request(&mut self, kind: PendingKind, method: &'static str, params: Value) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
+    fn send_request(&mut self, id: u64, kind: PendingKind, method: &'static str, params: Value) -> u64 {
         self.pending.insert(id, kind);
         let _ = self.outgoing.send(json!({
             "jsonrpc": "2.0",
@@ -369,8 +410,10 @@ type ServerKey = (&'static str, PathBuf);
 pub struct LspManager {
     servers: HashMap<ServerKey, ServerEntry>,
     unavailable: HashSet<&'static str>,
+    failures: HashMap<ServerKey, (u32, Instant)>,
+    next_id: u64,
     open_docs: HashMap<PathBuf, (ServerKey, i32, u64)>,
-    diagnostics: HashMap<PathBuf, Vec<Diagnostic>>,
+    diagnostics: HashMap<PathBuf, Arc<[Diagnostic]>>,
 }
 
 fn hash_text(text: &str) -> u64 {
@@ -379,7 +422,23 @@ fn hash_text(text: &str) -> u64 {
     hasher.finish()
 }
 
+fn server_request_reply(method: &str, params: &Value) -> Value {
+    if method == "workspace/configuration" {
+        let count = params
+            .get("items")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        return Value::Array(vec![Value::Null; count]);
+    }
+    Value::Null
+}
+
 impl LspManager {
+    fn alloc_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
     fn ensure_server(
         &mut self,
         language: Language,
@@ -391,18 +450,42 @@ impl LspManager {
             return None;
         }
         let key = (spec.program, root.to_path_buf());
+        if let Some(&(count, retry_after)) = self.failures.get(&key)
+            && (count >= MAX_SERVER_CRASHES || Instant::now() < retry_after)
+        {
+            return None;
+        }
         if !self.servers.contains_key(&key) {
-            match ServerEntry::spawn(spec, root, Arc::clone(waker)) {
+            let init_id = self.alloc_id();
+            match ServerEntry::spawn(spec, root, init_id, Arc::clone(waker)) {
                 Ok(entry) => {
                     self.servers.insert(key.clone(), entry);
                 }
-                Err(_) => {
-                    self.unavailable.insert(spec.program);
+                Err(err) => {
+                    if err.kind() == io::ErrorKind::NotFound {
+                        self.unavailable.insert(spec.program);
+                    } else {
+                        self.record_failure(key);
+                    }
                     return None;
                 }
             }
         }
         Some(key)
+    }
+
+    fn record_failure(&mut self, key: ServerKey) {
+        let count = self.failures.get(&key).map_or(0, |&(c, _)| c) + 1;
+        let backoff = Duration::from_secs(5 * (1u64 << (count - 1).min(4)));
+        self.failures.insert(key, (count, Instant::now() + backoff));
+    }
+
+    /// Stops all running language servers and clears workspace state.
+    pub fn shutdown_all(&mut self) {
+        self.servers.clear();
+        self.open_docs.clear();
+        self.diagnostics.clear();
+        self.failures.clear();
     }
 
     /// Synchronizes an open document's full text with its language server.
@@ -414,15 +497,27 @@ impl LspManager {
         text: &str,
         waker: &Waker,
     ) {
-        let Some(spec) = server_for_language(language) else { return };
+        let Some(spec) = server_for_language(language) else {
+            // Switching a tab to PlainText or another unsupported language closes it.
+            self.close_document(path);
+            return;
+        };
+        let target_key = (spec.program, root.to_path_buf());
+        if let Some((existing_key, _, _)) = self.open_docs.get(path)
+            && *existing_key != target_key
+        {
+            self.close_document(path);
+        }
         let Some(key) = self.ensure_server(language, root, waker) else { return };
-        let uri = path_to_uri(path);
         let text_hash = hash_text(text);
+        if let Some((_, _, last_hash)) = self.open_docs.get(path)
+            && *last_hash == text_hash
+        {
+            return;
+        }
+        let uri = path_to_uri(path);
         let Some(server) = self.servers.get_mut(&key) else { return };
         if let Some((_, version, last_hash)) = self.open_docs.get_mut(path) {
-            if *last_hash == text_hash {
-                return;
-            }
             *last_hash = text_hash;
             *version += 1;
             server.send_notification(
@@ -485,11 +580,13 @@ impl LspManager {
         waker: &Waker,
     ) -> Option<u64> {
         let key = self.ensure_server(language, root, waker)?;
-        let server = self.servers.get_mut(&key)?;
-        if !server.ready {
+        if !self.servers.get(&key)?.ready {
             return None;
         }
+        let id = self.alloc_id();
+        let server = self.servers.get_mut(&key)?;
         Some(server.send_request(
+            id,
             PendingKind::Definition,
             "textDocument/definition",
             json!({
@@ -510,11 +607,13 @@ impl LspManager {
         waker: &Waker,
     ) -> Option<u64> {
         let key = self.ensure_server(language, root, waker)?;
-        let server = self.servers.get_mut(&key)?;
-        if !server.ready {
+        if !self.servers.get(&key)?.ready {
             return None;
         }
+        let id = self.alloc_id();
+        let server = self.servers.get_mut(&key)?;
         Some(server.send_request(
+            id,
             PendingKind::Hover,
             "textDocument/hover",
             json!({
@@ -536,19 +635,26 @@ impl LspManager {
                         break;
                     }
                     Incoming::Message(val) => {
-                        if let Some(id) = val.get("id").and_then(Value::as_u64) {
-                            if let Some(method) = val.get("method").and_then(Value::as_str) {
-                                // Server-to-client request: reply null/empty so it never blocks.
-                                let _ = method;
-                                let _ = server.outgoing.send(json!({
-                                    "jsonrpc": "2.0",
-                                    "id": id,
-                                    "result": Value::Null,
-                                }));
-                            } else if let Some(kind) = server.pending.remove(&id) {
+                        let method = val.get("method").and_then(Value::as_str);
+                        let raw_id = val.get("id").filter(|v| !v.is_null());
+                        if let (Some(method), Some(id)) = (method, raw_id) {
+                            // Server-to-client request (numeric or string id).
+                            let params = val.get("params").unwrap_or(&Value::Null);
+                            let _ = server.outgoing.send(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": server_request_reply(method, params),
+                            }));
+                        } else if let Some(id) = raw_id.and_then(Value::as_u64) {
+                            if let Some(kind) = server.pending.remove(&id) {
+                                let has_error = val.get("error").is_some_and(|e| !e.is_null());
                                 let result = val.get("result").cloned().unwrap_or(Value::Null);
                                 match kind {
                                     PendingKind::Initialize => {
+                                        if has_error {
+                                            dead_keys.push(key.clone());
+                                            break;
+                                        }
                                         server.ready = true;
                                         server.send_notification("initialized", json!({}));
                                         let queued = std::mem::take(&mut server.queued_notifications);
@@ -559,26 +665,25 @@ impl LspManager {
                                     PendingKind::Definition => {
                                         events.push(LspEvent::Definition {
                                             id,
-                                            locations: parse_locations(&result),
+                                            locations: if has_error { Vec::new() } else { parse_locations(&result) },
                                         });
                                     }
                                     PendingKind::Hover => {
                                         events.push(LspEvent::Hover {
                                             id,
-                                            text: parse_hover(&result),
+                                            text: if has_error { None } else { parse_hover(&result) },
                                         });
                                     }
                                 }
                             }
-                        } else if val.get("method").and_then(Value::as_str)
-                            == Some("textDocument/publishDiagnostics")
+                        } else if method == Some("textDocument/publishDiagnostics")
                             && let Some(params) = val.get("params")
                             && let Some((path, diags)) = parse_publish_diagnostics(params)
                         {
                             if diags.is_empty() {
                                 self.diagnostics.remove(&path);
                             } else {
-                                self.diagnostics.insert(path, diags);
+                                self.diagnostics.insert(path, Arc::from(diags));
                             }
                             events.push(LspEvent::DiagnosticsUpdated);
                         }
@@ -588,13 +693,32 @@ impl LspManager {
         }
         for key in dead_keys {
             self.servers.remove(&key);
-            self.open_docs.retain(|_, (k, _, _)| *k != key);
+            self.record_failure(key.clone());
+            let mut cleared = false;
+            let stale_paths: Vec<PathBuf> = self
+                .open_docs
+                .iter()
+                .filter(|(_, (k, _, _))| *k == key)
+                .map(|(p, _)| p.clone())
+                .collect();
+            for path in stale_paths {
+                self.open_docs.remove(&path);
+                if self.diagnostics.remove(&path).is_some() {
+                    cleared = true;
+                }
+            }
+            if cleared {
+                events.push(LspEvent::DiagnosticsUpdated);
+            }
         }
         events
     }
 
-    pub fn diagnostics_for(&self, path: &Path) -> &[Diagnostic] {
-        self.diagnostics.get(path).map_or(&[], Vec::as_slice)
+    pub fn diagnostics_for(&self, path: &Path) -> Arc<[Diagnostic]> {
+        self.diagnostics
+            .get(path)
+            .cloned()
+            .unwrap_or_else(|| Arc::from([]))
     }
 
     pub fn all_diagnostics(&self) -> Vec<(&PathBuf, &[Diagnostic])> {
@@ -602,16 +726,20 @@ impl LspManager {
             .diagnostics
             .iter()
             .filter(|(_, d)| !d.is_empty())
-            .map(|(p, d)| (p, d.as_slice()))
+            .map(|(p, d)| (p, d.as_ref()))
             .collect();
         out.sort_by(|a, b| a.0.cmp(b.0));
         out
     }
 
+    pub fn has_any_diagnostics(&self) -> bool {
+        self.diagnostics.values().any(|d| !d.is_empty())
+    }
+
     pub fn counts(&self) -> (usize, usize) {
         let (mut errors, mut warnings) = (0, 0);
         for diags in self.diagnostics.values() {
-            for d in diags {
+            for d in diags.iter() {
                 match d.severity {
                     Severity::Error => errors += 1,
                     Severity::Warning => warnings += 1,
@@ -715,20 +843,36 @@ mod tests {
 
     #[test]
     fn test_uri_and_path_round_trip() {
-        let p = Path::new("/tmp/my project/main.rs");
+        let p = Path::new("/tmp/my project/café/main.rs");
         let uri = path_to_uri(p);
-        assert_eq!(uri, "file:///tmp/my%20project/main.rs");
+        assert_eq!(uri, "file:///tmp/my%20project/caf%C3%A9/main.rs");
         assert_eq!(uri_to_path(&uri), Some(p.to_path_buf()));
+        assert_eq!(
+            uri_to_path("file://localhost/tmp/main.rs"),
+            Some(PathBuf::from("/tmp/main.rs"))
+        );
     }
 
     #[test]
     fn test_utf16_position_conversions() {
-        let text = "a🦀b\ncd";
+        let text = "a🦀b\r\ncd";
         // '🦀' takes 2 UTF-16 code units, so 'b' is at col 3 (char index 2).
         assert_eq!(pos_to_char(text, 0, 3), 2);
+        // End-of-line column stops before `\r` in CRLF.
+        assert_eq!(pos_to_char(text, 0, 99), 3);
         assert_eq!(char_to_pos(text, 2), (0, 3));
-        assert_eq!(pos_to_char(text, 1, 1), 5);
-        assert_eq!(char_to_pos(text, 5), (1, 1));
+        assert_eq!(pos_to_char(text, 1, 1), 6);
+        assert_eq!(char_to_pos(text, 6), (1, 1));
+    }
+
+    #[test]
+    fn test_workspace_configuration_reply_matches_item_count() {
+        let reply = server_request_reply(
+            "workspace/configuration",
+            &json!({"items": [{"section": "rust"}, {"section": "cargo"}]}),
+        );
+        assert_eq!(reply, json!([null, null]));
+        assert_eq!(server_request_reply("client/registerCapability", &json!({})), Value::Null);
     }
 
     #[test]

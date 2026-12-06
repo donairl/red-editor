@@ -300,12 +300,12 @@ fn draw_unsaved(ui: &mut egui::Ui, i18n: &I18n, path: &Path) -> Option<CardActio
 
 fn draw_raw(ui: &mut egui::Ui, title: &str, id: (&str, &str), value: Option<&Value>) {
     let Some(value) = value else { return };
-    let mut text = serde_json::to_string_pretty(value).unwrap_or_default();
-    if let Some((cut, _)) = text.char_indices().nth(MAX_RAW_CHARS) {
-        text.truncate(cut);
-        text.push('…');
-    }
     egui::CollapsingHeader::new(title).id_salt(id).default_open(false).show(ui, |ui| {
+        let mut text = serde_json::to_string_pretty(value).unwrap_or_default();
+        if let Some((cut, _)) = text.char_indices().nth(MAX_RAW_CHARS) {
+            text.truncate(cut);
+            text.push('…');
+        }
         ui.add(egui::Label::new(egui::RichText::new(text).monospace().small()).wrap());
     });
 }

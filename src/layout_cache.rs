@@ -118,6 +118,7 @@ impl Style {
             Style::Highlighted(job) => {
                 let mut job = (**job).clone();
                 job.wrap.max_width = wrap_width;
+                job.keep_trailing_whitespace = true;
                 job
             }
             Style::Plain {

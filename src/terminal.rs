@@ -23,8 +23,30 @@ const SCROLLBACK: usize = 5000;
 const PADDING: f32 = 4.0;
 
 /// Shells found on `PATH` that the Console panel offers in its menu.
-pub fn available_shells() -> Vec<&'static str> {
-    available_shells_in(std::env::var_os("PATH").as_deref())
+/// Cached once so the UI frame loop never stats `PATH` on every frame.
+pub fn available_shells() -> &'static [&'static str] {
+    static SHELLS: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    SHELLS
+        .get_or_init(|| available_shells_in(std::env::var_os("PATH").as_deref()))
+        .as_slice()
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 fn available_shells_in(path_env: Option<&std::ffi::OsStr>) -> Vec<&'static str> {
@@ -35,11 +57,13 @@ fn available_shells_in(path_env: Option<&std::ffi::OsStr>) -> Vec<&'static str> 
     let Some(path_env) = path_env else {
         return Vec::new();
     };
-    let dirs: Vec<std::path::PathBuf> = std::env::split_paths(path_env).collect();
+    let dirs: Vec<std::path::PathBuf> = std::env::split_paths(path_env)
+        .filter(|d| !d.as_os_str().is_empty())
+        .collect();
     CANDIDATES
         .iter()
         .copied()
-        .filter(|name| dirs.iter().any(|dir| dir.join(name).is_file()))
+        .filter(|name| dirs.iter().any(|dir| is_executable_file(&dir.join(name))))
         .collect()
 }
 
@@ -168,8 +192,15 @@ impl Terminal {
             .name("terminal-reader".into())
             .spawn(move || {
                 let mut buf = [0u8; 8192];
-                // Ends with an error (EIO on Linux) once the shell is gone.
-                while let Ok(n @ 1..) = reader.read(&mut buf) {
+                // Ends with EOF or an unrecoverable error (EIO on Linux) once
+                // the shell is gone; retry EINTR instead of killing the tab.
+                loop {
+                    let n = match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    };
                     let replies = {
                         let mut parser = lock(&thread_parser);
                         parser.process(&buf[..n]);
@@ -299,7 +330,30 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            if let Some(fg) = self.master.process_group_leader()
+                && fg > 0
+            {
+                // SAFETY: signaling the PTY foreground job group with no pointers.
+                unsafe {
+                    libc::killpg(fg, libc::SIGHUP);
+                    libc::killpg(fg, libc::SIGKILL);
+                }
+            }
+            if let Some(pid) = self.child.process_id()
+                && pid > 0
+            {
+                // SAFETY: portable-pty calls setsid() so the shell leads its group.
+                unsafe {
+                    libc::killpg(pid as libc::pid_t, libc::SIGHUP);
+                    libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+                }
+            }
+        }
         let _ = self.child.kill();
+        // Reap the child so killed console tabs never leave <defunct> zombies.
+        let _ = self.child.wait();
     }
 }
 
@@ -760,7 +814,13 @@ mod tests {
         #[cfg(windows)]
         let names = ["pwsh.exe", "cmd.exe"];
         for name in names {
-            std::fs::write(dir.join(name), "").unwrap();
+            let p = dir.join(name);
+            std::fs::write(&p, "").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
         }
         assert_eq!(available_shells_in(Some(dir.as_os_str())), names);
         assert!(available_shells_in(None).is_empty());

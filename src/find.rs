@@ -24,7 +24,22 @@ fn fold(c: char, case_sensitive: bool) -> char {
 
 /// Every non-overlapping match of `query` in `text`, in order.
 pub fn find_all(text: &str, query: &str, case_sensitive: bool) -> Vec<Range> {
-    let needle: Vec<char> = query.chars().map(|c| fold(c, case_sensitive)).collect();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    if case_sensitive {
+        let needle_chars = query.chars().count();
+        let mut out = Vec::new();
+        let mut last_byte = 0;
+        let mut char_pos = 0;
+        for (byte_idx, _) in text.match_indices(query) {
+            char_pos += text[last_byte..byte_idx].chars().count();
+            last_byte = byte_idx;
+            out.push((char_pos, char_pos + needle_chars));
+        }
+        return out;
+    }
+    let needle: Vec<char> = query.chars().map(|c| fold(c, false)).collect();
     if needle.is_empty() {
         return Vec::new();
     }
@@ -229,6 +244,9 @@ pub struct FindState {
     pub current: Option<Range>,
     /// Where to search from when there is no current match.
     pub anchor: Option<usize>,
+    /// Cached key `(tab_id, text_len, text_hash, query, case_sensitive)` so
+    /// idle frames while the Find bar is open skip rescanning the document.
+    pub(crate) cache_key: Option<(u64, usize, u64, String, bool)>,
 }
 
 /// What the user asked of the bar this frame.

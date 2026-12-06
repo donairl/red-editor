@@ -127,13 +127,14 @@ impl TextEditorApp {
             ("view.fold_all", String::new(), ShortcutAction::FoldAll),
             ("view.unfold_all", String::new(), ShortcutAction::UnfoldAll),
         ];
-        ui.separator();
-        for (key, shortcut, action) in fold_items {
-            let label = self.i18n.t(key);
-            if ui.add_enabled_ui(editing, |ui| menu_item(ui, label, &shortcut)).inner {
-                self.apply_shortcut(&ctx, action);
+        ui.menu_button(self.i18n.t("view.fold").to_owned(), |ui| {
+            for (key, shortcut, action) in fold_items {
+                let label = self.i18n.t(key);
+                if ui.add_enabled_ui(editing, |ui| menu_item(ui, label, &shortcut)).inner {
+                    self.apply_shortcut(&ctx, action);
+                }
             }
-        }
+        });
         ui.separator();
         let blame = egui::Button::new(self.i18n.t("view.blame"))
             .selected(self.show_blame)
@@ -243,6 +244,17 @@ impl TextEditorApp {
             .clicked()
         {
             self.show_git_log = !self.show_git_log;
+            ui.close();
+        }
+        if ui
+            .add(
+                egui::Button::new(self.i18n.t("problems.title"))
+                    .selected(self.show_problems)
+                    .shortcut_text(shortcuts::label(&ctx, &shortcuts::TOGGLE_PROBLEMS)),
+            )
+            .clicked()
+        {
+            self.show_problems = !self.show_problems;
             ui.close();
         }
         if menu_item(

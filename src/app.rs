@@ -443,7 +443,7 @@ pub struct TextEditorApp {
     pub show_problems: bool,
     /// Minimal LSP client manager (diagnostics, definition, hover).
     pub lsp: crate::lsp::LspManager,
-    pub(crate) pending_lsp_def: Option<(u64, String, Language, usize)>,
+    pub(crate) pending_lsp_def: Option<(u64, u64, String, Language, usize)>,
     pub(crate) pending_lsp_hover: Option<(u64, egui::Pos2)>,
     pub(crate) last_hover_target: Option<(PathBuf, usize)>,
     pub(crate) lsp_hover_text: Option<(egui::Pos2, String)>,
@@ -528,7 +528,7 @@ pub struct EditorRequest {
     /// gutter's chevrons. Empty while folding is off. Set every frame.
     pub foldable: Vec<(usize, usize)>,
     /// LSP diagnostics for the active document.
-    pub diagnostics: Vec<crate::lsp::Diagnostic>,
+    pub diagnostics: std::sync::Arc<[crate::lsp::Diagnostic]>,
 }
 
 impl Default for TextEditorApp {
@@ -1261,9 +1261,10 @@ impl TextEditorApp {
             self.lsp_root(),
         ) {
             let (line, col) = crate::lsp::char_to_pos(&self.active_tab().text_content, at);
+            let tab_id = self.active_tab().id;
             let waker = Self::lsp_waker(ctx);
             if let Some(id) = self.lsp.request_definition(&path, language, &root, line, col, &waker) {
-                self.pending_lsp_def = Some((id, name, language, at));
+                self.pending_lsp_def = Some((id, tab_id, name, language, at));
                 return;
             }
         }
@@ -1331,12 +1332,12 @@ impl TextEditorApp {
             match event {
                 crate::lsp::LspEvent::DiagnosticsUpdated => {}
                 crate::lsp::LspEvent::Definition { id, locations } => {
-                    if let Some((pending_id, name, language, at)) = self.pending_lsp_def.take()
-                        && pending_id == id
+                    if self.pending_lsp_def.as_ref().is_some_and(|(pid, ..)| *pid == id)
+                        && let Some((_, tab_id, name, language, at)) = self.pending_lsp_def.take()
                     {
                         if let Some(loc) = locations.into_iter().next() {
                             self.open_lsp_location(loc.path, loc.line, loc.col);
-                        } else {
+                        } else if self.active_tab().id == tab_id {
                             self.goto_definition_local_or_search(ctx, name, language, at);
                         }
                     }
@@ -1390,11 +1391,37 @@ impl TextEditorApp {
     }
 
     fn refresh_find_matches(&mut self) {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let tab = &self.tabs[self.active_tab_index];
+        let tab_id = tab.id;
+        let text_len = tab.text_content.len();
+        let mut hasher = DefaultHasher::new();
+        tab.text_content.hash(&mut hasher);
+        let text_hash = hasher.finish();
+        let unchanged = self.find.cache_key.as_ref().is_some_and(
+            |&(cached_id, len, hash, ref q, cs)| {
+                cached_id == tab_id
+                    && len == text_len
+                    && hash == text_hash
+                    && q == &self.find.query
+                    && cs == self.find.case_sensitive
+            },
+        );
+        if unchanged {
+            return;
+        }
         self.find.matches = find::find_all(
-            &self.active_tab().text_content,
+            &self.tabs[self.active_tab_index].text_content,
             &self.find.query,
             self.find.case_sensitive,
         );
+        self.find.cache_key = Some((
+            tab_id,
+            text_len,
+            text_hash,
+            self.find.query.clone(),
+            self.find.case_sensitive,
+        ));
         let matches = &self.find.matches;
         self.find.current = self.find.current.filter(|c| matches.contains(c));
     }
@@ -1509,6 +1536,7 @@ impl TextEditorApp {
             ShortcutAction::MarkdownPreview => self.toggle_markdown_preview(),
             ShortcutAction::ToggleConsole => self.toggle_console(ctx),
             ShortcutAction::NewConsole => self.new_console(ctx),
+            ShortcutAction::ToggleProblems => self.show_problems = !self.show_problems,
             ShortcutAction::ToggleAgent => self.toggle_agent_panel(ctx),
             ShortcutAction::NewAgentSession => self.new_agent_session(ctx),
             ShortcutAction::AddSelectionToAgent => self.add_selection_to_agent(ctx),
@@ -1801,14 +1829,13 @@ impl TextEditorApp {
     /// new extension unless the user picked one, and git is asked for the
     /// new path's HEAD copy.
     pub fn rebase_tabs(&mut self, from: &Path, to: &Path) {
+        let mut closed = Vec::new();
         for tab in &mut self.tabs {
-            let Some(path) = tab
-                .current_path
-                .as_deref()
-                .and_then(|path| file_ops::rebase(path, from, to))
-            else {
+            let Some(old_path) = tab.current_path.as_deref() else { continue };
+            let Some(path) = file_ops::rebase(old_path, from, to) else {
                 continue;
             };
+            closed.push(old_path.to_path_buf());
             if tab.language_override.is_none() {
                 tab.active_language = Language::from_path(&path);
             }
@@ -1816,6 +1843,9 @@ impl TextEditorApp {
             tab.git_base = None;
             tab.marks_text = None;
             tab.current_path = Some(path);
+        }
+        for old_path in closed {
+            self.lsp.close_document(&old_path);
         }
     }
 
@@ -2148,7 +2178,12 @@ impl TextEditorApp {
                 continue;
             }
             match self.tabs[index].save() {
-                Ok(()) => saved = true,
+                Ok(()) => {
+                    if let Some(path) = self.tabs[index].current_path.as_deref() {
+                        self.lsp.save_document(path, &self.tabs[index].text_content);
+                    }
+                    saved = true;
+                }
                 Err(err) => {
                     let message =
                         self.i18n.tf("msg.save_failed", &[("error", &err.to_string())]);
@@ -2186,6 +2221,7 @@ impl TextEditorApp {
     /// results.
     pub fn open_folder(&mut self, folder: PathBuf) {
         self.agent_workspace_changing(&folder);
+        self.lsp.shutdown_all();
         self.close_diff_view();
         self.close_tabs_where(0, |_, _| true);
         self.search.stop();
@@ -2586,6 +2622,10 @@ impl eframe::App for TextEditorApp {
         storage.set_string(AGENT_SETTINGS_KEY, self.agent_settings.to_storage());
         storage.set_string(AGENT_PANEL_OPEN_KEY, self.show_agent.to_string());
         storage.set_string(SESSION_KEY, Session::from_app(self).to_storage());
+    }
+
+    fn on_exit(&mut self) {
+        self.lsp.shutdown_all();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -3058,7 +3098,7 @@ impl eframe::App for TextEditorApp {
             request.diagnostics = self.tabs[active_idx]
                 .current_path
                 .as_deref()
-                .map_or_else(Vec::new, |p| self.lsp.diagnostics_for(p).to_vec());
+                .map_or_else(|| std::sync::Arc::from([]), |p| self.lsp.diagnostics_for(p));
             if !too_large {
                 let tab = &mut self.tabs[active_idx];
                 request.hidden = tab.hidden_ranges().to_vec();
@@ -3303,7 +3343,10 @@ impl eframe::App for TextEditorApp {
                 self.last_hover_target = None;
                 self.lsp_hover_text = None;
             }
-            if let Some((_, ref text)) = self.lsp_hover_text {
+            let diag_tooltip_shown = drawn.iter().any(|(_, (_, _, folds))| folds.showing_diag_tooltip);
+            if !diag_tooltip_shown
+                && let Some((_, ref text)) = self.lsp_hover_text
+            {
                 egui::Tooltip::always_open(
                     ctx.clone(),
                     ui.layer_id(),
