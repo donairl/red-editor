@@ -73,6 +73,10 @@ struct Picker {
 const PICKER_ROWS: usize = 8;
 
 impl AgentPanel {
+    pub(crate) fn picker_is_open(&self) -> bool {
+        self.picker.is_some()
+    }
+
     /// Attaches a chip unless the same one is there already.
     fn add_chip(&mut self, chip: Chip) {
         if !self.chips.contains(&chip) {

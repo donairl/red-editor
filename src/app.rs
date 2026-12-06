@@ -91,8 +91,17 @@ pub(crate) const CONTEXT_CHAR: &str = "context_char";
 /// the row's hover text shows it.
 pub(crate) const MIN_RECENT_FOLDER_WIDTH: f32 = 48.0;
 
+static NEXT_TAB_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_tab_id() -> u64 {
+    NEXT_TAB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct DocumentTab {
+    /// Stable monotonic identity for egui widget state (undo stack, scroll,
+    /// caret) so closing an earlier tab never shifts state into another tab.
+    pub id: u64,
     pub text_content: String,
     pub saved_content: String,
     pub current_path: Option<PathBuf>,
@@ -165,6 +174,7 @@ impl Default for DocumentTab {
 impl DocumentTab {
     pub fn default_new() -> Self {
         Self {
+            id: next_tab_id(),
             text_content: String::new(),
             saved_content: String::new(),
             current_path: None,
@@ -191,6 +201,7 @@ impl DocumentTab {
         let (content, disk_stamp) = read_document(&path)?;
         let active_language = Language::from_path(&path);
         Ok(Self {
+            id: next_tab_id(),
             text_content: content.clone(),
             saved_content: content,
             current_path: Some(path),
@@ -284,7 +295,7 @@ impl DocumentTab {
 
     pub fn save(&mut self) -> Result<(), std::io::Error> {
         if let Some(ref path) = self.current_path {
-            fs::write(path, &self.text_content)?;
+            file_ops::write_atomic(path, &self.text_content)?;
             self.saved_content = self.text_content.clone();
             self.disk_stamp = disk_stamp(path);
             self.disk_conflict = false;
@@ -436,6 +447,9 @@ pub struct TextEditorApp {
     pub(crate) pending_lsp_hover: Option<(u64, egui::Pos2)>,
     pub(crate) last_hover_target: Option<(PathBuf, usize)>,
     pub(crate) lsp_hover_text: Option<(egui::Pos2, String)>,
+    /// Set once exit has been confirmed (or no tabs are dirty), so the native
+    /// window close handler lets the window close.
+    pub(crate) allow_close: bool,
     /// The Command Palette / Quick Open popup.
     pub palette: Palette,
     /// Recently opened files and folders, for File > Open Recent.
@@ -574,6 +588,7 @@ impl Default for TextEditorApp {
             pending_lsp_hover: None,
             last_hover_target: None,
             lsp_hover_text: None,
+            allow_close: false,
             palette: Palette::default(),
             history: History::default(),
             theme: ThemeId::System,
@@ -864,9 +879,10 @@ impl TextEditorApp {
 
     /// The widget id of one editor pane, for the active tab.
     pub(crate) fn editor_id_of(&self, pane: Pane) -> egui::Id {
+        let tab_id = self.tabs[self.active_tab_index].id;
         match pane {
-            Pane::Main => egui::Id::unique(("editor", self.active_tab_index)),
-            Pane::Split => egui::Id::unique(("editor-split", self.active_tab_index)),
+            Pane::Main => egui::Id::unique(("editor", tab_id)),
+            Pane::Split => egui::Id::unique(("editor-split", tab_id)),
         }
     }
 
@@ -1634,6 +1650,11 @@ impl TextEditorApp {
         if self.tabs.len() <= 1 {
             self.tabs[0] = DocumentTab::default_new();
             self.active_tab_index = 0;
+            self.hunk_popup = None;
+            self.diff_view = None;
+            if matches!(self.pending_action, Some(PendingAction::CloseTab(_))) {
+                self.pending_action = None;
+            }
             self.show_welcome_page();
         } else {
             self.tabs.remove(index);
@@ -1641,6 +1662,29 @@ impl TextEditorApp {
                 self.active_tab_index -= 1;
             } else if self.active_tab_index >= self.tabs.len() {
                 self.active_tab_index = self.tabs.len() - 1;
+            }
+            if let Some(PendingAction::CloseTab(target)) = self.pending_action {
+                self.pending_action = if target == index {
+                    None
+                } else if target > index {
+                    Some(PendingAction::CloseTab(target - 1))
+                } else {
+                    Some(PendingAction::CloseTab(target))
+                };
+            }
+            if let Some(popup) = &mut self.hunk_popup {
+                if popup.tab == index {
+                    self.hunk_popup = None;
+                } else if popup.tab > index {
+                    popup.tab -= 1;
+                }
+            }
+            if let Some(diff) = &mut self.diff_view {
+                if diff.tab == index {
+                    self.diff_view = None;
+                } else if diff.tab > index {
+                    diff.tab -= 1;
+                }
             }
         }
     }
@@ -1656,9 +1700,21 @@ impl TextEditorApp {
             .enumerate()
             .map(|(i, t)| t.is_dirty() || !close(i, t))
             .collect();
+        for (i, tab) in self.tabs.iter().enumerate() {
+            if !keep[i]
+                && let Some(path) = tab.current_path.as_deref()
+            {
+                self.lsp.close_document(path);
+            }
+        }
         if !keep.contains(&true) {
             self.tabs = vec![DocumentTab::default_new()];
             self.active_tab_index = 0;
+            self.hunk_popup = None;
+            self.diff_view = None;
+            if matches!(self.pending_action, Some(PendingAction::CloseTab(_))) {
+                self.pending_action = None;
+            }
             self.show_welcome_page();
             return;
         }
@@ -1672,6 +1728,27 @@ impl TextEditorApp {
                 .unwrap_or(0)
         };
         self.active_tab_index = new_index(target);
+        if let Some(PendingAction::CloseTab(old)) = self.pending_action {
+            self.pending_action = keep
+                .get(old)
+                .copied()
+                .filter(|k| *k)
+                .map(|_| PendingAction::CloseTab(new_index(old)));
+        }
+        if let Some(popup) = &mut self.hunk_popup {
+            if keep.get(popup.tab) == Some(&true) {
+                popup.tab = new_index(popup.tab);
+            } else {
+                self.hunk_popup = None;
+            }
+        }
+        if let Some(diff) = &mut self.diff_view {
+            if keep.get(diff.tab) == Some(&true) {
+                diff.tab = new_index(diff.tab);
+            } else {
+                self.diff_view = None;
+            }
+        }
         let mut flags = keep.into_iter();
         self.tabs.retain(|_| flags.next().unwrap_or(true));
     }
@@ -1952,24 +2029,42 @@ impl TextEditorApp {
     fn save_as_with(&mut self, pick_path: impl FnOnce(&DocumentTab) -> Option<PathBuf>) -> bool {
         if let Some(path) = pick_path(self.active_tab()) {
             // The formatter goes by the language the tab will have once it is
-            // saved here; put the old one back if the write fails.
+            // saved here; put the old language and text back if the write fails.
             let previous_language = self.active_tab().active_language;
+            let previous_text = self.active_tab().text_content.clone();
+            let previous_path = self.active_tab().current_path.clone();
             self.active_tab_mut().active_language = Language::from_path(&path);
             let warning = self.prepare_for_save(self.active_tab_index);
             let text_to_save = self.active_tab().text_content.clone();
-            match fs::write(&path, &text_to_save) {
+            match file_ops::write_atomic(&path, &text_to_save) {
                 Ok(_) => {
+                    if let Some(old_path) = previous_path.as_deref()
+                        && old_path != path.as_path()
+                    {
+                        self.lsp.close_document(old_path);
+                    }
                     let active = self.active_tab_mut();
                     active.saved_content = active.text_content.clone();
                     active.disk_stamp = disk_stamp(&path);
                     active.disk_conflict = false;
                     active.active_language = Language::from_path(&path);
-                    active.current_path = Some(path);
+                    active.current_path = Some(path.clone());
+                    active.git_base = None;
+                    active.marks_text = None;
+                    active.line_marks = LineMarks::default();
+                    self.lsp.save_document(&path, &text_to_save);
+                    self.history.record(path, EntryKind::File);
+                    self.git.request_refresh();
+                    if let Some(explorer) = &mut self.explorer {
+                        explorer.refresh();
+                    }
                     self.status_message = Some(self.saved_message(warning));
                     true
                 }
                 Err(err) => {
-                    self.active_tab_mut().active_language = previous_language;
+                    let active = self.active_tab_mut();
+                    active.active_language = previous_language;
+                    active.text_content = previous_text;
                     self.status_message = Some((self.i18n.tf("msg.save_failed", &[("error", &err.to_string())]), true));
                     false
                 }
@@ -2039,9 +2134,15 @@ impl TextEditorApp {
         let mut saved = false;
         for index in 0..self.tabs.len() {
             let tab = &self.tabs[index];
+            let agent_pending = tab.current_path.as_deref().is_some_and(|p| {
+                self.agent.edits.iter().any(|e| {
+                    e == p || p.canonicalize().ok().as_deref() == Some(e.as_path())
+                })
+            });
             let quiet = tab.current_path.is_some()
                 && tab.is_dirty()
                 && !tab.disk_conflict
+                && !agent_pending
                 && !tab.changed_on_disk();
             if !quiet {
                 continue;
@@ -2134,7 +2235,7 @@ impl TextEditorApp {
         let Some(path) = pick_path(self.active_tab()) else {
             return false;
         };
-        if let Err(err) = fs::write(&path, "") {
+        if let Err(err) = fs::OpenOptions::new().write(true).create_new(true).open(&path) {
             self.file_op_failed(&path, &err);
             return false;
         }
@@ -2232,10 +2333,19 @@ impl TextEditorApp {
         self.open_file_in_tab(path);
     }
 
+    /// Intercepts native window close (`X` / Alt+F4) when unsaved tabs exist.
+    pub(crate) fn handle_close_request(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.any_dirty() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.pending_action = Some(PendingAction::Exit);
+        }
+    }
+
     pub fn trigger_exit(&mut self, ctx: &egui::Context) {
         if self.any_dirty() {
             self.pending_action = Some(PendingAction::Exit);
         } else {
+            self.allow_close = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
@@ -2246,6 +2356,7 @@ impl TextEditorApp {
                 self.close_tab(index);
             }
             PendingAction::Exit => {
+                self.allow_close = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
@@ -2256,13 +2367,13 @@ impl TextEditorApp {
             match response {
                 ModalResponse::Save => {
                     let is_exit = action == PendingAction::Exit;
-                    let saved = match action {
-                        PendingAction::CloseTab(idx) => self.save_tab(idx),
+                    let (saved, target_idx) = match action {
+                        PendingAction::CloseTab(idx) => (self.save_tab(idx), Some(idx)),
                         PendingAction::Exit => {
                             if let Some(idx) = self.tabs.iter().position(|t| t.is_dirty()) {
-                                self.save_tab(idx)
+                                (self.save_tab(idx), Some(idx))
                             } else {
-                                true
+                                (true, None)
                             }
                         }
                     };
@@ -2271,15 +2382,34 @@ impl TextEditorApp {
                             if self.any_dirty() {
                                 self.pending_action = Some(PendingAction::Exit);
                             } else {
+                                self.allow_close = true;
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                             }
                         } else {
                             self.execute_pending_action(ctx, action);
                         }
+                    } else if let Some(idx) = target_idx
+                        && self.tabs.get(idx).is_some_and(|t| t.disk_conflict)
+                    {
+                        self.active_tab_index = idx;
                     }
                 }
                 ModalResponse::Discard => {
-                    self.execute_pending_action(ctx, action);
+                    if action == PendingAction::Exit {
+                        if let Some(idx) = self.tabs.iter().position(|t| t.is_dirty()) {
+                            let tab = &mut self.tabs[idx];
+                            tab.text_content = tab.saved_content.clone();
+                            tab.caret = tab.caret.min(tab.text_content.chars().count());
+                        }
+                        if self.any_dirty() {
+                            self.pending_action = Some(PendingAction::Exit);
+                        } else {
+                            self.allow_close = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    } else {
+                        self.execute_pending_action(ctx, action);
+                    }
                 }
                 ModalResponse::Cancel => {
                     // Action cancelled, do nothing
@@ -2460,6 +2590,7 @@ impl eframe::App for TextEditorApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.handle_close_request(&ctx);
         self.poll_agent(&ctx);
         self.poll_lsp(&ctx);
         let theme = theme::apply(&ctx, self.theme);
@@ -2519,69 +2650,57 @@ impl eframe::App for TextEditorApp {
             self.apply_shortcut(&ctx, action);
         }
 
+        // Centralized Escape precedence: never steal Escape from foreground
+        // modals, popups, inline Explorer edits, or the Agent `@` picker.
+        let modal_open = self.show_about_modal
+            || self.pending_action.is_some()
+            || self.active_tab().disk_conflict
+            || self.git_confirm.is_some()
+            || self.pending_delete.is_some();
+        let foreground_overlay = modal_open
+            || self.hunk_popup.is_some()
+            || self.symbol_picker.visible
+            || self.explorer.as_ref().is_some_and(|e| e.is_editing())
+            || (self.show_agent && self.agent.picker_is_open())
+            || self.git_graph.as_ref().is_some_and(|g| g.new_branch.is_some())
+            || egui::Popup::is_any_open(&ctx);
+
         // The palette floats over every bar, so its Escape comes first.
-        if self.palette.visible
+        if !modal_open
+            && self.palette.visible
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             self.palette.close();
             self.editor_request.focus = true;
-        }
-        if !console_focused
-            && self.goto.visible
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            self.goto.visible = false;
-            self.editor_request.focus = true;
-        }
-        if !console_focused
-            && self.search.visible
-            && !self.find.visible
-            && !self.goto.visible
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            self.close_search();
-        }
-        if !console_focused
-            && self.find.visible
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            self.close_find();
-        }
-        if let Some(graph) = &self.git_graph
-            && graph.new_branch.is_none()
-            && !console_focused
-            && !self.find.visible
-            && !self.goto.visible
-            && !self.search.visible
-            && self.git_confirm.is_none()
-            && !self.show_about_modal
-            && self.pending_action.is_none()
-            && !self.active_tab().disk_conflict
-            && !egui::Popup::is_any_open(&ctx)
-            && !ctx.egui_wants_keyboard_input()
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            self.toggle_git_graph(&ctx);
-        }
-        if self.diff_view.is_some()
-            && !console_focused
-            && !self.palette.visible
-            && self.git_confirm.is_none()
-            && !self.show_about_modal
-            && self.pending_action.is_none()
-            && !egui::Popup::is_any_open(&ctx)
-            && !ctx.egui_wants_keyboard_input()
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            self.close_diff_view();
-        }
-        if self.zen_mode
-            && !self.find.visible
-            && !self.goto.visible
-            && !self.search.visible
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            self.toggle_zen_mode(&ctx);
+        } else if !console_focused && !foreground_overlay {
+            if self.goto.visible
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                self.goto.visible = false;
+                self.editor_request.focus = true;
+            } else if self.find.visible
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                self.close_find();
+            } else if self.search.visible
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                self.close_search();
+            } else if self.diff_view.is_some()
+                && !ctx.egui_wants_keyboard_input()
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                self.close_diff_view();
+            } else if self.git_graph.is_some()
+                && !ctx.egui_wants_keyboard_input()
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                self.toggle_git_graph(&ctx);
+            } else if self.zen_mode
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                self.toggle_zen_mode(&ctx);
+            }
         }
         if self.find.visible {
             self.refresh_find_matches();
@@ -2993,6 +3112,7 @@ impl eframe::App for TextEditorApp {
             } else {
                 None
             };
+            let active_tab_id = self.tabs[active_idx].id;
             // The document, once; or twice side by side when the split is
             // on. Both views read the same tab, so an edit in either shows
             // in both; the typing goes to the view with the keyboard.
@@ -3078,7 +3198,7 @@ impl eframe::App for TextEditorApp {
                     let painted = ui
                         .scope_builder(
                             egui::UiBuilder::new()
-                                .id_salt((pane, active_idx))
+                                .id_salt((pane, active_tab_id))
                                 .max_rect(rect),
                             |ui| draw(ui, pane, id, pane_request, pane_scroll),
                         )
@@ -3090,7 +3210,7 @@ impl eframe::App for TextEditorApp {
                 let painted = ui
                     .scope_builder(
                         egui::UiBuilder::new()
-                            .id_salt((Pane::Main, active_idx))
+                            .id_salt((Pane::Main, active_tab_id))
                             .max_rect(full),
                         |ui| draw(ui, Pane::Main, main_id, request, scroll_to),
                     )
@@ -6353,5 +6473,82 @@ mod tests {
         assert!(app.search.visible);
         assert_eq!(app.search.query, "helper");
         assert!(app.search.case_sensitive && app.search.whole_word);
+    }
+
+    #[test]
+    fn test_discard_on_multi_dirty_exit_only_discards_first_tab() {
+        let mut app = TextEditorApp::default();
+        app.tabs[0].text_content = "dirty 1".into();
+        app.open_new_tab();
+        app.tabs[1].text_content = "dirty 2".into();
+
+        let ctx = egui::Context::default();
+        app.trigger_exit(&ctx);
+        assert_eq!(app.pending_action, Some(PendingAction::Exit));
+
+        app.handle_modal_response(&ctx, ModalResponse::Discard);
+        assert!(!app.tabs[0].is_dirty());
+        assert!(app.tabs[1].is_dirty(), "second dirty tab must not be discarded yet");
+        assert_eq!(app.pending_action, Some(PendingAction::Exit));
+        assert!(!app.allow_close);
+
+        app.handle_modal_response(&ctx, ModalResponse::Discard);
+        assert!(!app.tabs[1].is_dirty());
+        assert_eq!(app.pending_action, None);
+        assert!(app.allow_close);
+    }
+
+    #[test]
+    fn test_native_close_request_cancels_when_dirty() {
+        let mut app = TextEditorApp::default();
+        app.tabs[0].text_content = "unsaved".into();
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+        let mut out = ctx.run_ui(input, |ui| {
+            app.handle_close_request(ui.ctx());
+        });
+        out.textures_delta.clear();
+        assert_eq!(app.pending_action, Some(PendingAction::Exit));
+        assert!(!app.allow_close);
+    }
+
+    #[test]
+    fn test_closing_first_tab_keeps_second_tab_editor_id_stable() {
+        let mut app = TextEditorApp { show_welcome: false, ..Default::default() };
+        app.open_new_tab();
+        assert_eq!(app.tabs.len(), 2);
+        let second_id_before = app.editor_id();
+        app.close_tab(0);
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.active_tab_index, 0);
+        assert_eq!(app.editor_id(), second_id_before);
+    }
+
+    #[test]
+    fn test_new_file_without_workspace_refuses_to_overwrite_existing_file() {
+        let dir = folder_with_notes("new_file_no_overwrite");
+        let existing = dir.join("keep.txt");
+        fs::write(&existing, "important").unwrap();
+        let mut app = TextEditorApp::default();
+
+        assert!(!app.new_file_with(|_| Some(existing.clone())));
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "important");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_autosave_skips_unreviewed_agent_edits() {
+        let dir = folder_with_notes("autosave_agent_skip");
+        let file = dir.join("a.txt");
+        fs::write(&file, "before").unwrap();
+        let mut app = TextEditorApp::default();
+        app.open_file_in_tab(file.clone());
+        app.active_tab_mut().text_content = "agent edit".into();
+        app.agent.edits.push(file.canonicalize().unwrap());
+
+        assert!(!app.autosave_now());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "before");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

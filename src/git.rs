@@ -347,9 +347,10 @@ impl Repo {
         match self.git_paths(&["restore", "--staged"], paths) {
             Ok(_) => Ok(()),
             // Before the first commit there is no HEAD to restore from.
-            Err(GitError::Failed(_)) => self
-                .git_paths(&["rm", "--cached", "-r", "-q"], paths)
-                .map(drop),
+            Err(GitError::Failed(_)) if self.git(&["rev-parse", "--verify", "HEAD"]).is_err() => {
+                self.git_paths(&["rm", "--cached", "-r", "-q"], paths)
+                    .map(drop)
+            }
             Err(e) => Err(e),
         }
     }
@@ -391,6 +392,7 @@ impl Repo {
         let branch = status
             .branch
             .ok_or_else(|| GitError::Failed("HEAD is detached".to_owned()))?;
+        validate_git_arg("branch", &branch)?;
         let remotes = self.git(&["remote"])?;
         let remotes: Vec<&str> = remotes.lines().filter(|l| !l.is_empty()).collect();
         let remote = match remotes.as_slice() {
@@ -399,14 +401,18 @@ impl Repo {
             several if several.contains(&"origin") => "origin",
             _ => return Err(GitError::Failed("several remotes; push from the console".to_owned())),
         };
-        run(&self.root, &["push", "-u", remote, &branch], None, NETWORK_TIMEOUT).map(drop)
+        validate_git_arg("remote", remote)?;
+        let refspec = format!("refs/heads/{branch}");
+        run(&self.root, &["push", "-u", "--", remote, &refspec], None, NETWORK_TIMEOUT).map(drop)
     }
 
     pub fn switch(&self, branch: &str) -> Result<(), GitError> {
+        validate_git_arg("branch", branch)?;
         self.git(&["switch", branch]).map(drop)
     }
 
     pub fn create_branch(&self, branch: &str) -> Result<(), GitError> {
+        validate_git_arg("branch", branch)?;
         self.git(&["switch", "-c", branch]).map(drop)
     }
 
@@ -476,6 +482,7 @@ impl Repo {
 
     /// The date and full message of `hash`.
     pub fn commit_details(&self, hash: &str) -> Result<CommitDetails, GitError> {
+        validate_git_arg("commit", hash)?;
         let out = self.git(&["show", "-s", "--format=%ci%n%B", hash])?;
         let (date, message) = out.split_once('\n').unwrap_or((out.as_str(), ""));
         Ok(CommitDetails {
@@ -486,22 +493,27 @@ impl Repo {
 
     /// Makes branch `name` point at `hash` without switching to it.
     pub fn branch_at(&self, name: &str, hash: &str) -> Result<(), GitError> {
+        validate_git_arg("branch", name)?;
+        validate_git_arg("commit", hash)?;
         self.git(&["branch", "--", name, hash]).map(drop)
     }
 
     /// Deletes a fully merged local branch; git refuses an unmerged one.
     pub fn delete_branch(&self, name: &str) -> Result<(), GitError> {
+        validate_git_arg("branch", name)?;
         self.git(&["branch", "-d", "--", name]).map(drop)
     }
 
     /// The files `hash` changed.
     pub fn commit_files(&self, hash: &str) -> Result<Vec<CommitFile>, GitError> {
+        validate_git_arg("commit", hash)?;
         let out = self.git(&["show", "--name-status", "--format=", "-z", "-M", hash])?;
         Ok(parse_name_status(&self.root, &out))
     }
 
     /// What `hash` changed in `path`.
     pub fn commit_diff(&self, hash: &str, path: &Path) -> Result<Vec<DiffLine>, GitError> {
+        validate_git_arg("commit", hash)?;
         let rel = self.relative(path).ok_or(GitError::NotRepo)?;
         let out = self.git(&["show", "--format=", "--no-ext-diff", "--no-color", "-M", hash, "--", &rel])?;
         Ok(parse_diff(&out))
@@ -509,6 +521,7 @@ impl Repo {
 
     /// Makes the work tree's `path` what it was in `hash`.
     pub fn restore_from(&self, hash: &str, path: &Path) -> Result<(), GitError> {
+        validate_git_arg("commit", hash)?;
         let source = format!("--source={hash}");
         self.git_paths(&["restore", &source, "--worktree"], &[path.to_path_buf()])
             .map(drop)
@@ -516,6 +529,7 @@ impl Repo {
 
     /// Checks out `hash`, leaving HEAD detached.
     pub fn checkout_detached(&self, hash: &str) -> Result<(), GitError> {
+        validate_git_arg("commit", hash)?;
         self.git(&["switch", "--detach", hash]).map(drop)
     }
 
@@ -743,6 +757,15 @@ pub fn parse_log(out: &str) -> Vec<Commit> {
             parents: f[6].split(' ').filter(|p| !p.is_empty()).map(str::to_owned).collect(),
         })
         .collect()
+}
+
+/// Rejects empty, option-like (`-…`), or control-character git ref/remote
+/// arguments so user or repo values cannot inject CLI flags.
+fn validate_git_arg(kind: &str, value: &str) -> Result<(), GitError> {
+    if value.is_empty() || value.starts_with('-') || value.chars().any(char::is_control) {
+        return Err(GitError::Failed(format!("invalid {kind} name: {value:?}")));
+    }
+    Ok(())
 }
 
 /// Parses `git show --name-status --format= -z`: `X\0path\0`, or
@@ -1305,6 +1328,10 @@ mod tests {
         assert_eq!(repo.status().unwrap().branch.as_deref(), Some("main"));
 
         assert_eq!(repo.push(), Err(GitError::Failed("no remote configured".into())));
+        assert!(repo.switch("--force").is_err());
+        assert!(repo.create_branch("-bad").is_err());
+        assert!(repo.checkout_detached("--orphan").is_err());
+        assert!(repo.commit_details("--exec=evil").is_err());
         fs::remove_dir_all(&root).unwrap();
     }
 }

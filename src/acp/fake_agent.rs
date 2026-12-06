@@ -174,7 +174,7 @@ fn run(input: PipeReader, mut out: PipeWriter, options: FakeOptions) {
                         let method = parts.next().unwrap_or("");
                         let mut request: Value = serde_json::from_str(parts.next().unwrap_or("{}")).unwrap_or(Value::Null);
                         if let Some(object) = request.as_object_mut() {
-                            object.insert("sessionId".into(), json!("s1"));
+                            object.insert("sessionId".into(), json!(format!("s{sessions}")));
                         }
                         open_prompt = Some(id);
                         send(&mut out, json!({"jsonrpc": "2.0", "id": "rpc-1", "method": method, "params": request}));

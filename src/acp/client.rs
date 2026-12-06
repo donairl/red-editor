@@ -425,16 +425,40 @@ impl Client {
     }
 
     fn on_request(&mut self, id: Value, method: &str, request_params: Value) {
+        if self.is_finished() {
+            return;
+        }
+        let session_matches = || {
+            let active = self.session_id.as_ref().map(|s| s.0.as_ref());
+            let given = request_params.get("sessionId").and_then(Value::as_str);
+            active.is_some() && active == given
+        };
         match method {
             "session/request_permission" => self.on_permission_request(id, request_params),
             // Answered at once, or by a watcher thread when the process ends.
             _ if method.starts_with("terminal/") => {
+                if !session_matches() {
+                    self.conn.respond(
+                        id,
+                        Err(RpcError { code: -32602, message: "unknown or inactive sessionId".to_owned() }),
+                    );
+                    return;
+                }
                 if !self.terminals.handle(id.clone(), method, request_params) {
                     self.conn.respond(id, Err(RpcError::method_not_found(method)));
                 }
             }
-            _ => match FsCall::parse(method, request_params) {
-                Some(Ok(call)) => self.fs_queue.push((id, call)),
+            _ => match FsCall::parse(method, request_params.clone()) {
+                Some(Ok(call)) => {
+                    if !session_matches() {
+                        self.conn.respond(
+                            id,
+                            Err(RpcError { code: -32602, message: "unknown or inactive sessionId".to_owned() }),
+                        );
+                        return;
+                    }
+                    self.fs_queue.push((id, call));
+                }
                 Some(Err(error)) => self.conn.respond(id, Err(error)),
                 None => self.conn.respond(id, Err(RpcError::method_not_found(method))),
             },
@@ -470,7 +494,7 @@ impl Client {
     }
 
     fn on_notification(&mut self, method: &str, params: Value) {
-        if method != "session/update" {
+        if self.is_finished() || method != "session/update" {
             return;
         }
         let Ok(notification) = serde_json::from_value::<SessionNotification>(params) else {
@@ -920,9 +944,21 @@ mod tests {
 
     #[cfg(unix)]
     fn create_terminal(client: &mut Client, script: &str) -> String {
-        let params = serde_json::json!({"command": "sh", "args": ["-c", script], "cwd": "/"});
+        let params = serde_json::json!({"command": "sh", "args": ["-c", script]});
         let echo = rpc(client, "terminal/create", &params.to_string());
         echo["result"]["terminalId"].as_str().unwrap_or_else(|| panic!("{echo}")).to_owned()
+    }
+
+    #[cfg(unix)]
+    fn ready_in_temp() -> Client {
+        let mut client = Client::new(
+            fake_agent::connect(FakeOptions::default()),
+            None,
+            std::env::temp_dir(),
+            Instant::now(),
+        );
+        pump(&mut client, |c| c.phase == Phase::Ready);
+        client
     }
 
     #[cfg(unix)]
@@ -938,7 +974,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn test_terminal_round_trip_through_the_agent() {
-        let mut client = ready(FakeOptions::default());
+        let mut client = ready_in_temp();
         let id = create_terminal(&mut client, "echo from-terminal");
         let target = format!(r#"{{"terminalId": "{id}"}}"#);
         let waited = rpc(&mut client, "terminal/wait_for_exit", &target);
@@ -955,7 +991,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn test_new_session_and_drop_kill_the_terminals() {
-        let mut client = ready(FakeOptions::default());
+        let mut client = ready_in_temp();
         let id = create_terminal(&mut client, "sleep 30");
         let pid = client.terminals().pid(&id).unwrap();
         assert!(client.wants_repaint(Instant::now()), "a running terminal keeps the panel repainting");

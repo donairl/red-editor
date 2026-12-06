@@ -99,13 +99,24 @@ pub fn resolve(root: &Path, path: &Path, allow_missing: bool) -> Result<PathBuf,
             let base = loop {
                 match ancestor.canonicalize() {
                     Ok(base) => break base,
-                    Err(_) => {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        // A dangling symlink fails canonicalize() with NotFound
+                        // while symlink_metadata() succeeds; reject it so writes
+                        // cannot follow a symlink out of the workspace.
+                        match std::fs::symlink_metadata(ancestor) {
+                            Ok(_) => return Err(outside()),
+                            Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(meta_err) => {
+                                return Err(error(INTERNAL, format!("{}: {meta_err}", path.display())));
+                            }
+                        }
                         let (Some(name), Some(parent)) = (ancestor.file_name(), ancestor.parent()) else {
                             return Err(outside());
                         };
                         missing.push(name.to_owned());
                         ancestor = parent;
                     }
+                    Err(e) => return Err(error(INTERNAL, format!("{}: {e}", path.display()))),
                 }
             };
             missing.iter().rev().fold(base, |acc, part| acc.join(part))
@@ -293,5 +304,22 @@ pub mod tests {
         let error = FsCall::parse("fs/read_text_file", serde_json::json!({"path": 3})).unwrap().unwrap_err();
         assert_eq!(error.code, INVALID_PARAMS);
         assert!(FsCall::parse("terminal/create", Value::Null).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_dangling_symlink_out_of_workspace_is_refused() {
+        let root = temp_dir("dangling_sym");
+        let outside = root.parent().unwrap().join("rred_dangling_outside_target.txt");
+        let _ = std::fs::remove_file(&outside);
+        let link = root.join("escape.txt");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        let mut buffers = MemBuffers::default();
+        let write = FsCall::Write(WriteTextFileRequest::new("s1", link, "pwn"));
+        let err = handle(&root, &mut buffers, &write).0.unwrap_err();
+        assert_eq!(err.code, INVALID_PARAMS);
+        assert!(buffers.open.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

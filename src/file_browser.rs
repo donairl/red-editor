@@ -496,6 +496,11 @@ impl Explorer {
         }
     }
 
+    /// Whether the inline rename / new-file field is currently open.
+    pub fn is_editing(&self) -> bool {
+        self.editing.is_some()
+    }
+
     #[cfg(test)]
     pub fn editing(&self) -> Option<&InlineEdit> {
         self.editing.as_ref()

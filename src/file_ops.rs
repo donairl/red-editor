@@ -3,8 +3,55 @@
 //! Holds no egui or app state, so every function is tested on a temp folder.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Writes `content` to `path` atomically via a sibling temporary file,
+/// `sync_all`, and rename. Preserves existing permissions and resolves a
+/// symlink target so saving never replaces a symlink with a plain file.
+pub fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
+    let target = if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        fs::canonicalize(path)?
+    } else {
+        path.to_path_buf()
+    };
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let existing_perms = fs::metadata(&target).ok().map(|m| m.permissions());
+    let pid = std::process::id();
+    let (tmp_path, mut file) = loop {
+        let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".red-tmp-{pid}-{seq}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let write_res = (|| -> io::Result<()> {
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        if let Some(perms) = existing_perms {
+            let _ = fs::set_permissions(&tmp_path, perms);
+        }
+        fs::rename(&tmp_path, &target)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
 
 /// Why a typed name cannot be used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -259,6 +306,30 @@ mod tests {
             validate_name(&dir, "b.rs", Some(&dir.join("a.rs"))),
             Err(NameError::Exists)
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_write_atomic_writes_overwrites_and_cleans_up_temp() {
+        let dir = temp("write_atomic");
+        let file = dir.join("note.txt");
+        write_atomic(&file, "first").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "first");
+        write_atomic(&file, "second").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "second");
+        let leftover = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().starts_with(".red-tmp-"));
+        assert!(!leftover, "no temp file left behind");
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.txt");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            write_atomic(&link, "via-link").unwrap();
+            assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+            assert_eq!(fs::read_to_string(&file).unwrap(), "via-link");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

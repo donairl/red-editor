@@ -197,7 +197,21 @@ impl Terminals {
             .map_or(DEFAULT_OUTPUT_LIMIT, |n| usize::try_from(n).unwrap_or(usize::MAX))
             .min(MAX_OUTPUT_LIMIT);
         let cwd = match &request.cwd {
-            Some(dir) => self.inner.cwd.join(dir),
+            Some(dir) => {
+                let candidate = if dir.is_absolute() {
+                    dir.clone()
+                } else {
+                    self.inner.cwd.join(dir)
+                };
+                let resolved = super::fs::resolve(&self.inner.cwd, &candidate, false)?;
+                if !resolved.is_dir() {
+                    return Err(RpcError {
+                        code: INVALID_PARAMS,
+                        message: format!("cwd is not a directory: {}", dir.display()),
+                    });
+                }
+                resolved
+            }
             None => self.inner.cwd.clone(),
         };
         let (reader, writer) = std::io::pipe().map_err(internal)?;
@@ -696,5 +710,29 @@ mod tests {
         assert_eq!(view.exit.unwrap().exit_code, Some(0));
         assert!(rig.terminals.view("other").is_none());
         assert!(!rig.terminals.any_running());
+    }
+
+    #[test]
+    fn test_cwd_outside_workspace_is_refused() {
+        let workspace = std::env::temp_dir().join(format!("red_term_ws_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&workspace);
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (responder, answers) = Responder::channel();
+        let terminals = Terminals::new(responder, workspace.clone());
+        let (command, args) = script("echo hi");
+        assert!(terminals.handle(
+            json!(1),
+            "terminal/create",
+            json!({
+                "sessionId": "s1",
+                "command": command,
+                "args": args,
+                "cwd": workspace.parent().unwrap(),
+            }),
+        ));
+        let line = answers.recv_timeout(Duration::from_secs(5)).unwrap();
+        let msg: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(msg["error"]["code"], json!(INVALID_PARAMS));
+        let _ = std::fs::remove_dir_all(&workspace);
     }
 }

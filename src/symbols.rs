@@ -904,7 +904,9 @@ pub fn show_picker(
                         None => field.request_focus(),
                     }
                 }
-                if ui.input(|i| i.key_pressed(Key::Escape)) || ui.button("\u{d7}").clicked() {
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
+                    || ui.button("\u{d7}").clicked()
+                {
                     action = Some(PickerAction::Close);
                 }
             });

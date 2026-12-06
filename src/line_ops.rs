@@ -167,7 +167,11 @@ pub fn toggle_comment(text: &str, selection: Range, style: CommentStyle) -> Opti
     let is_blank = |row: &str| row.trim().is_empty();
     let is_commented = |row: &str| {
         let body = row.trim_start();
-        body.starts_with(open) && close.is_none_or(|close| body.trim_end().ends_with(close))
+        body.starts_with(open)
+            && close.is_none_or(|close| {
+                let trimmed = body.trim_end();
+                trimmed.len() >= open.len() + close.len() && trimmed.ends_with(close)
+            })
     };
     let targets: Vec<usize> = (first..=last).filter(|&row| !is_blank(doc.rows[row])).collect();
     if targets.is_empty() {
@@ -194,7 +198,7 @@ pub fn toggle_comment(text: &str, selection: Range, style: CommentStyle) -> Opti
             if let Some(close) = close {
                 let trimmed = rest.trim_end();
                 let trailing = &rest[trimmed.len()..];
-                let mut body = trimmed[..trimmed.len() - close.len()].to_owned();
+                let mut body = trimmed.strip_suffix(close).unwrap_or(trimmed).to_owned();
                 if body.ends_with(' ') {
                     body.pop();
                 }
@@ -472,5 +476,21 @@ mod tests {
         assert_eq!(trim_trailing_whitespace("a\n  \n"), Some("a\n\n".to_owned()));
         assert_eq!(trim_trailing_whitespace("a\nb\n"), None);
         assert_eq!(trim_trailing_whitespace(""), None);
+    }
+
+    #[test]
+    fn test_toggle_comment_overlapping_block_markers_do_not_panic() {
+        for (lang, text) in [
+            (Language::Css, "/*/"),
+            (Language::Html, "<!-->"),
+            (Language::Html, "<!--->"),
+            (Language::Blade, "{{--}}"),
+            (Language::Twig, "{#}"),
+            (Language::Smarty, "{*}"),
+        ] {
+            let style = comment_style(lang).unwrap();
+            let edited = toggle_comment(text, (0, 0), style).expect("comments instead of panicking");
+            assert!(edited.text.len() > text.len(), "{lang:?}: {}", edited.text);
+        }
     }
 }

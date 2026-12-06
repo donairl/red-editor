@@ -109,7 +109,10 @@ impl TextEditorApp {
             && !ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| {
                 area.response.rect.contains(p) || (p - popup.pos).length() < 16.0
             });
-        if action.is_none() && (clicked_outside || ctx.input(|i| i.key_pressed(egui::Key::Escape))) {
+        if action.is_none()
+            && (clicked_outside
+                || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
+        {
             action = Some(HunkAction::Close);
         }
         match action {
