@@ -3118,7 +3118,7 @@ dependencies = [
 
 [[package]]
 name = "red_text_editor"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "agent-client-protocol-schema",
  "eframe",

@@ -1,6 +1,6 @@
 [package]
 name = "red_text_editor"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 authors = ["Donny Airlangga"]
 description = "A light VS Code-style text editor built with Rust and egui"
