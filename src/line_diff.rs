@@ -61,6 +61,46 @@ impl LineMarks {
         }
         self.lines[line - 1] = Some(mark);
     }
+
+    /// 1-based start line of each contiguous changed hunk, in document order.
+    pub fn hunk_lines(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut in_hunk = false;
+        for (i, mark) in self.lines.iter().enumerate() {
+            if mark.is_some() {
+                if !in_hunk {
+                    out.push(i + 1);
+                    in_hunk = true;
+                }
+            } else {
+                in_hunk = false;
+            }
+        }
+        out
+    }
+
+    /// Next (`forward = true`) or previous 1-based hunk line relative to `current_line`,
+    /// wrapping at the ends of the document.
+    pub fn step_hunk(&self, current_line: usize, forward: bool) -> Option<usize> {
+        let hunks = self.hunk_lines();
+        if hunks.is_empty() {
+            return None;
+        }
+        if forward {
+            hunks
+                .iter()
+                .copied()
+                .find(|&l| l > current_line)
+                .or_else(|| hunks.first().copied())
+        } else {
+            hunks
+                .iter()
+                .rev()
+                .copied()
+                .find(|&l| l < current_line)
+                .or_else(|| hunks.last().copied())
+        }
+    }
 }
 
 /// Marks the lines of `text` that differ from `base`. An empty `base`
@@ -257,5 +297,20 @@ mod tests {
         // A removal, marked on the line now in its place.
         assert_eq!(apply_hunk(base, "a\nc\nd\ne\n", 2).unwrap(), "a\nc\nd\ne\n");
         assert_eq!(hunk_at(base, text, 0), None);
+    }
+
+    #[test]
+    fn test_hunk_lines_and_step_hunk_wrap_around() {
+        let base = "1\n2\n3\n4\n5\n6\n";
+        let text = "1\nTWO\nTHREE\n4\n5\nSIX\n";
+        let m = marks(base, text);
+        assert_eq!(m.hunk_lines(), vec![2, 6]);
+        assert_eq!(m.step_hunk(1, true), Some(2));
+        assert_eq!(m.step_hunk(2, true), Some(6));
+        assert_eq!(m.step_hunk(6, true), Some(2));
+        assert_eq!(m.step_hunk(1, false), Some(6));
+        assert_eq!(m.step_hunk(6, false), Some(2));
+        assert_eq!(m.step_hunk(2, false), Some(6));
+        assert_eq!(LineMarks::default().step_hunk(1, true), None);
     }
 }

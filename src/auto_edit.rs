@@ -359,7 +359,8 @@ pub fn apply_events(
                 let edit = if modifiers.shift {
                     outdent(&state.text, state.selection, &unit)
                 } else {
-                    indent(&state.text, state.selection, &unit)
+                    crate::snippets::expand(&state.text, state.selection, language, &unit)
+                        .or_else(|| indent(&state.text, state.selection, &unit))
                 };
                 edit.unwrap_or_else(|| state.clone())
             }
@@ -754,5 +755,16 @@ mod tests {
             modifiers: egui::Modifiers::COMMAND,
         };
         assert!(apply_events("ab", (0, 0), &[ctrl_tab], Language::PlainText, &s).is_none());
+    }
+
+    #[test]
+    fn test_apply_events_tab_expands_snippet_or_indents() {
+        let s = EditorSettings::default();
+        let (edit, handled) = apply_events("fn", (2, 2), &[tab(false)], Language::Rust, &s).unwrap();
+        assert_eq!(edit, ed("fn () {\n    \n}", 3, 3));
+        assert_eq!(handled, vec![0]);
+
+        let (edit, _) = apply_events("ab", (0, 0), &[tab(false)], Language::Rust, &s).unwrap();
+        assert_eq!(edit, ed("    ab", 4, 4));
     }
 }

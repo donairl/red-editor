@@ -406,5 +406,17 @@
   "lsp.no_actions": "没有可用的代码操作。",
   "lsp.no_server": "此文件没有正在运行的语言服务器。",
   "lsp.applied_edits": "已将更改应用到 {count} 个文件。",
-  "msg.formatting": "正在格式化…"
+  "msg.formatting": "正在格式化…",
+  "edit.sort_lines_asc": "按升序排列行",
+  "edit.sort_lines_desc": "按降序排列行",
+  "edit.uppercase": "转换为大写",
+  "edit.lowercase": "转换为小写",
+  "edit.join_lines": "合并行",
+  "edit.trim_whitespace": "删除行尾空白",
+  "git.next_change": "下一处更改",
+  "git.prev_change": "上一处更改",
+  "status.eol_tooltip": "将行尾序列转换为 {target}",
+  "status.eol_converted": "已将行尾序列转换为 {eol}。",
+  "status.spaces": "空格: {count}",
+  "status.tabs": "Tab"
 }

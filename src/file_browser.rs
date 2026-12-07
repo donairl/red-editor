@@ -517,11 +517,15 @@ impl Explorer {
     /// open with [`InlineEdit::error`] set.
     pub fn commit_edit(&mut self) -> Option<ExplorerAction> {
         let edit = self.editing.as_ref()?;
-        let current = match &edit.target {
-            EditTarget::Rename { path } => Some(path.as_path()),
-            _ => None,
+        let validation = match &edit.target {
+            EditTarget::NewFile { parent } | EditTarget::NewFolder { parent } => {
+                file_ops::validate_new_path(parent, &edit.name)
+            }
+            EditTarget::Rename { path } => {
+                file_ops::validate_name(edit.target.dir(), &edit.name, Some(path.as_path()))
+            }
         };
-        let action = match file_ops::validate_name(edit.target.dir(), &edit.name, current) {
+        let action = match validation {
             Err(NameError::Empty) => None,
             Err(error) => {
                 if let Some(edit) = self.editing.as_mut() {
@@ -646,6 +650,10 @@ pub struct ExplorerResponse {
     #[cfg_attr(not(test), allow(dead_code))]
     pub section_rect: Rect,
     #[cfg_attr(not(test), allow(dead_code))]
+    pub new_file_rect: Rect,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub new_folder_rect: Rect,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub search_rect: Rect,
     #[cfg_attr(not(test), allow(dead_code))]
     pub refresh_rect: Rect,
@@ -698,7 +706,15 @@ pub fn show(
     );
     let refresh_rect = collapse_all_rect.translate(vec2(-ACTION_SIZE, 0.0));
     let search_rect = refresh_rect.translate(vec2(-ACTION_SIZE, 0.0));
+    let new_folder_rect = search_rect.translate(vec2(-ACTION_SIZE, 0.0));
+    let new_file_rect = new_folder_rect.translate(vec2(-ACTION_SIZE, 0.0));
     // Registered after the header, so they win clicks inside their rects.
+    let new_file = ui
+        .interact(new_file_rect, section.id.with("new_file"), Sense::click())
+        .on_hover_text(i18n.t("explorer.new_file"));
+    let new_folder = ui
+        .interact(new_folder_rect, section.id.with("new_folder"), Sense::click())
+        .on_hover_text(i18n.t("explorer.new_folder"));
     let search = ui
         .interact(search_rect, section.id.with("search"), Sense::click())
         .on_hover_text(i18n.t("edit.find_in_files"));
@@ -717,14 +733,25 @@ pub fn show(
         &palette,
         explorer,
         section_rect,
-        section.hovered() || search.hovered() || refresh.hovered() || collapse_all.hovered(),
+        section.hovered()
+            || new_file.hovered()
+            || new_folder.hovered()
+            || search.hovered()
+            || refresh.hovered()
+            || collapse_all.hovered(),
         [
+            (new_file_rect, new_file.hovered()),
+            (new_folder_rect, new_folder.hovered()),
             (search_rect, search.hovered()),
             (refresh_rect, refresh.hovered()),
             (collapse_all_rect, collapse_all.hovered()),
         ],
     );
-    if refresh.clicked() {
+    if new_file.clicked() {
+        explorer.begin_new(explorer.root().to_path_buf(), false);
+    } else if new_folder.clicked() {
+        explorer.begin_new(explorer.root().to_path_buf(), true);
+    } else if refresh.clicked() {
         explorer.refresh();
     } else if collapse_all.clicked() {
         explorer.collapse_all();
@@ -759,6 +786,8 @@ pub fn show(
         find_in_files: search.clicked(),
         action: None,
         section_rect,
+        new_file_rect,
+        new_folder_rect,
         search_rect,
         refresh_rect,
         collapse_all_rect,
@@ -961,7 +990,7 @@ fn paint_section_header(
     explorer: &Explorer,
     rect: Rect,
     hovered: bool,
-    actions: [(Rect, bool); 3],
+    actions: [(Rect, bool); 5],
 ) {
     let painter = ui.painter();
     let chevron = Rect::from_min_size(
@@ -1004,7 +1033,10 @@ fn paint_section_header(
                 painter.rect_filled(action.shrink(2.0), CornerRadius::same(4), palette.row_hover);
             }
         }
-        let [(search, _), (refresh, _), (collapse_all, _)] = actions;
+        let [(new_file, _), (new_folder, _), (search, _), (refresh, _), (collapse_all, _)] =
+            actions;
+        paint_new_file_icon(painter, new_file.center(), palette.foreground);
+        paint_new_folder_icon(painter, new_folder.center(), palette.foreground);
         paint_search_icon(painter, search.center(), palette.foreground);
         paint_refresh_icon(painter, refresh.center(), palette.foreground);
         paint_collapse_all_icon(painter, collapse_all.center(), palette.foreground);
@@ -1412,6 +1444,35 @@ fn paint_collapse_all_icon(painter: &egui::Painter, center: egui::Pos2, color: C
     let back = front.translate(vec2(-2.5, -2.5));
     painter.line_segment([back.left_bottom(), back.left_top()], stroke);
     painter.line_segment([back.left_top(), back.right_top()], stroke);
+}
+
+/// A page outline with a `+` sign inside: header "New File".
+fn paint_new_file_icon(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
+    let stroke = Stroke::new(1.2, color);
+    let page = Rect::from_center_size(center, vec2(9.0, 11.0));
+    painter.rect_stroke(page, CornerRadius::ZERO, stroke, StrokeKind::Middle);
+    painter.line_segment(
+        [center + vec2(-2.2, 0.5), center + vec2(2.2, 0.5)],
+        stroke,
+    );
+    painter.line_segment(
+        [center + vec2(0.0, -1.7), center + vec2(0.0, 2.7)],
+        stroke,
+    );
+}
+
+/// A folder outline with a `+` sign inside: header "New Folder".
+fn paint_new_folder_icon(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
+    let stroke = Stroke::new(1.2, color);
+    let body = Rect::from_center_size(center + vec2(0.0, 1.0), vec2(11.0, 8.0));
+    painter.rect_stroke(body, CornerRadius::ZERO, stroke, StrokeKind::Middle);
+    painter.line_segment(
+        [body.left_top() + vec2(0.5, -1.5), body.left_top() + vec2(4.5, -1.5)],
+        stroke,
+    );
+    let c = body.center();
+    painter.line_segment([c + vec2(-2.0, 0.0), c + vec2(2.0, 0.0)], stroke);
+    painter.line_segment([c + vec2(0.0, -2.0), c + vec2(0.0, 2.0)], stroke);
 }
 
 #[cfg(test)]
@@ -2456,5 +2517,37 @@ mod tests {
         assert_eq!(stem_chars(".gitignore", false), 10);
         assert_eq!(stem_chars("src.old", true), 7);
         assert_eq!(stem_chars("héllo.rs", false), 5);
+    }
+
+    #[test]
+    fn test_header_new_file_and_new_folder_buttons_and_nested_commit() {
+        let root = fixture("header_new_buttons");
+        let ctx = egui::Context::default();
+        let mut explorer = Explorer::new(root.clone());
+        let (response, _) = run(&ctx, Vec::new(), &mut explorer, None);
+        assert_eq!(response.new_folder_rect.right(), response.search_rect.left());
+        assert_eq!(response.new_file_rect.right(), response.new_folder_rect.left());
+
+        run(&ctx, click(response.new_file_rect.center()), &mut explorer, None);
+        assert_eq!(
+            explorer.editing().unwrap().target,
+            EditTarget::NewFile { parent: root.clone() }
+        );
+        *explorer.edit_name_mut().unwrap() = "sub/mod.rs".into();
+        assert_eq!(
+            explorer.commit_edit(),
+            Some(ExplorerAction::Create {
+                dir: root.clone(),
+                name: "sub/mod.rs".into(),
+                folder: false,
+            })
+        );
+
+        run(&ctx, click(response.new_folder_rect.center()), &mut explorer, None);
+        assert_eq!(
+            explorer.editing().unwrap().target,
+            EditTarget::NewFolder { parent: root.clone() }
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

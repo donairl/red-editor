@@ -406,5 +406,17 @@
   "lsp.no_actions": "Keine Code-Aktionen verfügbar.",
   "lsp.no_server": "Kein Language-Server für diese Datei aktiv.",
   "lsp.applied_edits": "Änderungen in {count} Datei(en) angewendet.",
-  "msg.formatting": "Formatiere…"
+  "msg.formatting": "Formatiere…",
+  "edit.sort_lines_asc": "Zeilen aufsteigend sortieren",
+  "edit.sort_lines_desc": "Zeilen absteigend sortieren",
+  "edit.uppercase": "In Großbuchstaben umwandeln",
+  "edit.lowercase": "In Kleinbuchstaben umwandeln",
+  "edit.join_lines": "Zeilen verbinden",
+  "edit.trim_whitespace": "Nachgestellte Leerzeichen entfernen",
+  "git.next_change": "Nächste Änderung",
+  "git.prev_change": "Vorherige Änderung",
+  "status.eol_tooltip": "Zeilenenden in {target} konvertieren",
+  "status.eol_converted": "Zeilenenden nach {eol} konvertiert.",
+  "status.spaces": "Leerzeichen: {count}",
+  "status.tabs": "Tab"
 }

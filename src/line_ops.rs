@@ -289,6 +289,114 @@ pub fn trim_trailing_whitespace(text: &str) -> Option<String> {
     (out != text).then_some(out)
 }
 
+/// Sorts the selected lines (or all non-trailing lines when selection stays on a
+/// single line) alphabetically, `ascending` or descending. `None` if already sorted.
+pub fn sort_lines(text: &str, selection: Range, ascending: bool) -> Option<Edit> {
+    let doc = Rows::new(text);
+    let (sel_first, sel_last) = doc.block(selection);
+    let (first, last) = if sel_first < sel_last {
+        (sel_first, sel_last)
+    } else {
+        let end = if text.ends_with('\n') && doc.rows.len() > 1 {
+            doc.rows.len() - 2
+        } else {
+            doc.rows.len().saturating_sub(1)
+        };
+        (0, end)
+    };
+    if first >= last {
+        return None;
+    }
+    let mut rows = doc.rows.clone();
+    rows[first..=last].sort_by(|a, b| {
+        let ord = a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b));
+        if ascending { ord } else { ord.reverse() }
+    });
+    let new_text = join(&rows);
+    if new_text == text {
+        return None;
+    }
+    let new_doc = Rows::new(&new_text);
+    let start = new_doc.starts[first];
+    let end = new_doc.starts[last] + new_doc.len(last);
+    Some(Edit { text: new_text, selection: (start, end) })
+}
+
+/// Converts the selection (or word around the caret) to UPPERCASE or lowercase.
+/// `None` when nothing changes.
+pub fn transform_case(text: &str, selection: Range, upper: bool) -> Option<Edit> {
+    let (a, b) = if selection.0 != selection.1 {
+        (selection.0.min(selection.1), selection.0.max(selection.1))
+    } else {
+        select_next_match(text, selection)?
+    };
+    let byte_at = |at: usize| text.char_indices().nth(at).map_or(text.len(), |(byte, _)| byte);
+    let (ba, bb) = (byte_at(a), byte_at(b));
+    if ba >= bb {
+        return None;
+    }
+    let slice = &text[ba..bb];
+    let converted = if upper { slice.to_uppercase() } else { slice.to_lowercase() };
+    if converted == slice {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    out.push_str(&text[..ba]);
+    out.push_str(&converted);
+    out.push_str(&text[bb..]);
+    let end = a + converted.chars().count();
+    Some(Edit { text: out, selection: (a, end) })
+}
+
+/// Joins the selected lines (or current + next line when on a single line) into
+/// one line separated by single spaces. `None` when there is only one line left.
+pub fn join_lines(text: &str, selection: Range) -> Option<Edit> {
+    let doc = Rows::new(text);
+    let (first, sel_last) = doc.block(selection);
+    let last = if sel_last > first { sel_last } else { first + 1 };
+    if last >= doc.rows.len() {
+        return None;
+    }
+    let mut joined = doc.rows[first].trim_end_matches([' ', '\t']).to_owned();
+    let mut caret = joined.chars().count();
+    for &row in &doc.rows[first + 1..=last] {
+        let trimmed = row.trim_start_matches([' ', '\t']);
+        if !trimmed.is_empty() {
+            if !joined.is_empty() {
+                joined.push(' ');
+            }
+            caret = joined.chars().count();
+            joined.push_str(trimmed);
+        }
+    }
+    let mut rows: Vec<&str> = Vec::with_capacity(doc.rows.len() - (last - first));
+    rows.extend_from_slice(&doc.rows[..first]);
+    rows.push(&joined);
+    rows.extend_from_slice(&doc.rows[last + 1..]);
+    let new_text = join(&rows);
+    let pos = doc.starts[first] + caret;
+    Some(Edit {
+        text: new_text,
+        selection: if sel_last > first {
+            (doc.starts[first], doc.starts[first] + joined.chars().count())
+        } else {
+            (pos, pos)
+        },
+    })
+}
+
+/// Whether `text` uses Windows `CRLF` (`\r\n`) line endings.
+pub fn uses_crlf(text: &str) -> bool {
+    text.contains("\r\n")
+}
+
+/// Converts line endings between `LF` (`\n`) and `CRLF` (`\r\n`); `None` if unchanged.
+pub fn convert_line_endings(text: &str, to_crlf: bool) -> Option<String> {
+    let lf = text.replace("\r\n", "\n");
+    let out = if to_crlf { lf.replace('\n', "\r\n") } else { lf };
+    (out != text).then_some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -492,5 +600,54 @@ mod tests {
             let edited = toggle_comment(text, (0, 0), style).expect("comments instead of panicking");
             assert!(edited.text.len() > text.len(), "{lang:?}: {}", edited.text);
         }
+    }
+
+    #[test]
+    fn test_sort_lines_ascending_and_descending() {
+        let src = "banana\nApple\ncherry\n";
+        let asc = sort_lines(src, (0, 0), true).unwrap();
+        assert_eq!(asc.text, "Apple\nbanana\ncherry\n");
+        let desc = sort_lines(&asc.text, (0, 0), false).unwrap();
+        assert_eq!(desc.text, "cherry\nbanana\nApple\n");
+        assert_eq!(sort_lines("a\nb\n", (0, 0), true), None);
+    }
+
+    #[test]
+    fn test_sort_lines_respects_multi_line_selection() {
+        let src = "header\n3\n1\n2\nfooter";
+        let edit = sort_lines(src, (7, 12), true).unwrap();
+        assert_eq!(edit.text, "header\n1\n2\n3\nfooter");
+    }
+
+    #[test]
+    fn test_transform_case_on_word_and_selection() {
+        let edit = transform_case("hello world", (1, 1), true).unwrap();
+        assert_eq!(edit.text, "HELLO world");
+        assert_eq!(edit.selection, (0, 5));
+
+        let lower = transform_case(&edit.text, (0, 5), false).unwrap();
+        assert_eq!(lower.text, "hello world");
+        assert_eq!(transform_case("abc", (3, 3), false), None);
+    }
+
+    #[test]
+    fn test_join_lines_single_and_multiline() {
+        let joined = join_lines("  one  \n  two\nthree", (2, 2)).unwrap();
+        assert_eq!(joined.text, "  one two\nthree");
+        assert_eq!(joined.selection, (6, 6));
+
+        let multi = join_lines("a\n  b\n    c\nd", (0, 11)).unwrap();
+        assert_eq!(multi.text, "a b c\nd");
+        assert_eq!(join_lines("only", (0, 0)), None);
+    }
+
+    #[test]
+    fn test_convert_line_endings() {
+        assert!(!uses_crlf("a\nb\n"));
+        let crlf = convert_line_endings("a\nb\n", true).unwrap();
+        assert_eq!(crlf, "a\r\nb\r\n");
+        assert!(uses_crlf(&crlf));
+        assert_eq!(convert_line_endings(&crlf, false).as_deref(), Some("a\nb\n"));
+        assert_eq!(convert_line_endings("a\nb", false), None);
     }
 }

@@ -406,5 +406,17 @@
   "lsp.no_actions": "No hay acciones de código disponibles.",
   "lsp.no_server": "No hay un servidor de lenguaje activo para este archivo.",
   "lsp.applied_edits": "Cambios aplicados a {count} archivo(s).",
-  "msg.formatting": "Formateando…"
+  "msg.formatting": "Formateando…",
+  "edit.sort_lines_asc": "Ordenar líneas ascendente",
+  "edit.sort_lines_desc": "Ordenar líneas descendente",
+  "edit.uppercase": "Transformar a mayúsculas",
+  "edit.lowercase": "Transformar a minúsculas",
+  "edit.join_lines": "Unir líneas",
+  "edit.trim_whitespace": "Recortar espacios al final",
+  "git.next_change": "Siguiente cambio",
+  "git.prev_change": "Cambio anterior",
+  "status.eol_tooltip": "Convertir saltos de línea a {target}",
+  "status.eol_converted": "Saltos de línea convertidos a {eol}.",
+  "status.spaces": "Espacios: {count}",
+  "status.tabs": "Tab"
 }

@@ -3,8 +3,10 @@
 use eframe::egui;
 
 use crate::app::TextEditorApp;
+use crate::auto_edit;
 use crate::find;
 use crate::git_worker::Op;
+use crate::line_ops;
 use crate::theme;
 use crate::zoom;
 
@@ -70,7 +72,9 @@ impl TextEditorApp {
                 }
             }
 
-            if self.status_position.is_some() || self.status_bookmarks > 0 {
+            let mut convert_eol_to = None;
+            let mut toggle_settings = false;
+            if !self.show_welcome || self.status_position.is_some() || self.status_bookmarks > 0 {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some((line, col)) = self.status_position {
                         let (line, col) = (line.to_string(), col.to_string());
@@ -99,7 +103,59 @@ impl TextEditorApp {
                             self.show_bookmarks = !self.show_bookmarks;
                         }
                     }
+                    if !self.show_welcome {
+                        let is_crlf = line_ops::uses_crlf(&self.active_tab().text_content);
+                        let eol = if is_crlf { "CRLF" } else { "LF" };
+                        let target = if is_crlf { "LF" } else { "CRLF" };
+                        if ui
+                            .add(egui::Button::new(egui::RichText::new(eol).small()).frame(false))
+                            .on_hover_text(
+                                self.i18n.tf("status.eol_tooltip", &[("target", target)]),
+                            )
+                            .clicked()
+                        {
+                            convert_eol_to = Some(!is_crlf);
+                        }
+                        let unit = auto_edit::indent_unit(
+                            &self.active_tab().text_content,
+                            &self.editor_settings.indent_unit(),
+                        );
+                        let indent_label = if unit == "\t" {
+                            self.i18n.t("status.tabs").to_owned()
+                        } else {
+                            let n = unit.len().to_string();
+                            self.i18n.tf("status.spaces", &[("count", &n)])
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new(indent_label).small())
+                                    .frame(false),
+                            )
+                            .on_hover_text(self.i18n.t("file.settings"))
+                            .clicked()
+                        {
+                            toggle_settings = true;
+                        }
+                    }
                 });
+            }
+            if let Some(to_crlf) = convert_eol_to {
+                if let Some(converted) =
+                    line_ops::convert_line_endings(&self.active_tab().text_content, to_crlf)
+                {
+                    let tab = self.active_tab_mut();
+                    tab.text_content = converted;
+                    tab.caret = tab.caret.min(tab.text_content.chars().count());
+                    self.note_edit(ui.ctx());
+                }
+                let eol = if to_crlf { "CRLF" } else { "LF" };
+                self.status_message = Some((
+                    self.i18n.tf("status.eol_converted", &[("eol", eol)]),
+                    false,
+                ));
+            }
+            if toggle_settings {
+                self.show_settings = !self.show_settings;
             }
         });
     }
@@ -407,5 +463,29 @@ mod tests {
 
         assert!(app.i18n.select("en"));
         assert!(painted_text(&status(&mut app, Vec::new()), "Bookmarked: 2").is_some());
+    }
+
+    #[test]
+    fn test_status_bar_eol_and_indent_indicators_convert_and_open_settings() {
+        let mut app = TextEditorApp { show_welcome: false, ..Default::default() };
+        app.active_tab_mut().text_content = "fn main() {\n  let x = 1;\n}\n".to_owned();
+        assert!(app.i18n.select("en"));
+        let ctx = egui::Context::default();
+
+        let shapes = run_frame_with_events(&ctx, Vec::new(), |ui| app.show_status_bar(ui));
+        let (eol_rect, _) = painted_text(&shapes, "LF").expect("LF indicator");
+        let (indent_rect, _) = painted_text(&shapes, "Spaces: 2").expect("indent indicator");
+
+        run_frame_with_events(&ctx, click_events(eol_rect.center()), |ui| {
+            app.show_status_bar(ui)
+        });
+        assert!(app.active_tab().text_content.contains("\r\n"));
+        let shapes = run_frame_with_events(&ctx, Vec::new(), |ui| app.show_status_bar(ui));
+        assert!(painted_text(&shapes, "CRLF").is_some());
+
+        run_frame_with_events(&ctx, click_events(indent_rect.center()), |ui| {
+            app.show_status_bar(ui)
+        });
+        assert!(app.show_settings);
     }
 }

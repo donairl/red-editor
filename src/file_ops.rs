@@ -88,6 +88,39 @@ pub fn validate_name(dir: &Path, name: &str, current: Option<&Path>) -> Result<S
     Ok(name.to_string())
 }
 
+/// Validates a path relative to `dir` when creating a new file or folder,
+/// allowing nested `a/b.rs` names while rejecting empty, leading/trailing `/`,
+/// `.`/`..` segments, files used as intermediate folders, and existing targets.
+pub fn validate_new_path(dir: &Path, name: &str) -> Result<String, NameError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(NameError::Empty);
+    }
+    let normalized = trimmed.replace('\\', "/");
+    if normalized.starts_with('/') || normalized.ends_with('/') {
+        return Err(NameError::Separator);
+    }
+    let mut acc = dir.to_path_buf();
+    let segments: Vec<&str> = normalized.split('/').collect();
+    for (i, seg) in segments.iter().enumerate() {
+        if seg.is_empty() {
+            return Err(NameError::Separator);
+        }
+        if *seg == "." || *seg == ".." {
+            return Err(NameError::Reserved);
+        }
+        acc.push(seg);
+        let is_last = i + 1 == segments.len();
+        if !is_last && fs::symlink_metadata(&acc).is_ok() && !acc.is_dir() {
+            return Err(NameError::Exists);
+        }
+    }
+    if fs::symlink_metadata(&acc).is_ok() {
+        return Err(NameError::Exists);
+    }
+    Ok(normalized)
+}
+
 /// Whether `a` and `b` name the same file or folder under names that differ
 /// at most in letter case, so a rename between them only changes case on a
 /// case-insensitive file system. A hard link has another name, so it is not
@@ -123,16 +156,28 @@ pub fn rebase(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
     })
 }
 
-/// Creates an empty file `dir/name`; fails if anything has that name.
+/// Creates an empty file `dir/name` (creating missing parent folders for nested
+/// `a/b.rs` names); fails if anything has that name.
 pub fn create_file(dir: &Path, name: &str) -> io::Result<PathBuf> {
     let path = dir.join(name);
+    if let Some(parent) = path.parent()
+        && parent != dir
+    {
+        fs::create_dir_all(parent)?;
+    }
     fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
     Ok(path)
 }
 
-/// Creates the folder `dir/name`; fails if anything has that name.
+/// Creates the folder `dir/name` (creating missing parent folders for nested
+/// `a/b` names); fails if anything has that name.
 pub fn create_dir(dir: &Path, name: &str) -> io::Result<PathBuf> {
     let path = dir.join(name);
+    if let Some(parent) = path.parent()
+        && parent != dir
+    {
+        fs::create_dir_all(parent)?;
+    }
     fs::create_dir(&path)?;
     Ok(path)
 }
@@ -330,6 +375,33 @@ mod tests {
             assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
             assert_eq!(fs::read_to_string(&file).unwrap(), "via-link");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_validate_new_path_and_nested_create() {
+        let dir = temp("nested_new_path");
+        fs::write(dir.join("taken.rs"), "").unwrap();
+
+        assert_eq!(validate_new_path(&dir, " a/b/c.rs "), Ok("a/b/c.rs".to_owned()));
+        assert_eq!(validate_new_path(&dir, r"a\b.rs"), Ok("a/b.rs".to_owned()));
+        assert_eq!(validate_new_path(&dir, "   "), Err(NameError::Empty));
+        assert_eq!(validate_new_path(&dir, "../a.rs"), Err(NameError::Reserved));
+        assert_eq!(validate_new_path(&dir, "a/./b.rs"), Err(NameError::Reserved));
+        assert_eq!(validate_new_path(&dir, "/a/b.rs"), Err(NameError::Separator));
+        assert_eq!(validate_new_path(&dir, "a/b/"), Err(NameError::Separator));
+        assert_eq!(validate_new_path(&dir, "a//b.rs"), Err(NameError::Separator));
+        assert_eq!(validate_new_path(&dir, "taken.rs"), Err(NameError::Exists));
+        assert_eq!(validate_new_path(&dir, "taken.rs/mod.rs"), Err(NameError::Exists));
+
+        let nested = create_file(&dir, "sub/deep/mod.rs").unwrap();
+        assert!(nested.is_file());
+        assert_eq!(
+            create_file(&dir, "sub/deep/mod.rs").unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        let nested_dir = create_dir(&dir, "pkg/v1").unwrap();
+        assert!(nested_dir.is_dir());
         let _ = fs::remove_dir_all(&dir);
     }
 }

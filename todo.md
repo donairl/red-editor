@@ -10,8 +10,9 @@ Last updated 2026-11-19.
   plan: `docs/superpowers/plans/2026-11-03-command-palette.md`.
 - [x] **File operations in the Explorer** — done 2026-11-04
   (`src/file_ops.rs`): right-click New File, New Folder, Rename, Delete
-  (to the Trash), Reveal in Folder; names typed inline. Later: F2 / Delete
-  keys (needs a selected row), New buttons in the header, `a/b.rs` names.
+  (to the Trash), Reveal in Folder; names typed inline; New File / New
+  Folder buttons in the header and nested `a/b.rs` names added. Later:
+  F2 / Delete keys (needs a selected row).
 - [x] **Restore session** — done 2026-11-03 (`src/session.rs`): folder,
   saved tabs and the active tab.
 - [x] **Caret and scroll position per tab in the session** — done 2026-11-06
@@ -55,8 +56,9 @@ Last updated 2026-11-19.
   Still to do: two *different* tabs side by side, and dragging the seam.
 - [ ] **Multi-cursor / column select** — `Ctrl+D` exists, but egui's
   `TextEdit` has no multi-cursor; needs a custom text widget. Later.
-- [ ] **Snippets** — a short prefix + `Tab` expands to boilerplate (`fn` in
-  Rust, `html:5` in HTML).
+- [x] **Snippets** — done (`src/snippets.rs`, `src/auto_edit.rs`): a short
+  prefix + `Tab` expands boilerplate (`fn` in Rust, `html:5` in HTML, etc.)
+  with `$0` caret placement and preserved indentation.
 
 ## Git
 
@@ -67,10 +69,11 @@ Last updated 2026-11-19.
   the right side, folding unchanged runs.
 - [x] **Gutter diff popup** — done 2026-11-06: click a change marker for the
   old/new lines with Revert Change (editor only) and Stage Change (index
-  only, via `hash-object` + `update-index`). Hunks are taken against HEAD;
-  staging re-diffs against the index. Later: Unstage, next/prev change.
-- [ ] **Overview ruler** — marks on the scrollbar for find matches,
-  bookmarks and git changes.
+  only, via `hash-object` + `update-index`), plus next/prev change buttons
+  and Command Palette entries (`git.next_change` / `git.prev_change`). Hunks
+  are taken against HEAD; staging re-diffs against the index. Later: Unstage.
+- [x] **Overview ruler** — done (`src/editor_view.rs`): marks on the
+  scrollbar for find matches, bookmarks and git changes.
 
 ## Languages and tooling
 
@@ -112,9 +115,9 @@ Last updated 2026-11-19.
       direct child runs (a Job Object would fix it).
     - Editor shortcuts (Alt+Up, Ctrl+/, Ctrl+D…) still act on the document
       while the agent prompt has focus.
-- [ ] **Minimal LSP client** — diagnostics first (squiggles + a Problems
-  panel) from `rust-analyzer` / `gopls` / `tsserver`, then Go to Definition
-  (`F12`) and hover. Biggest feature, biggest cost.
+- [x] **Minimal LSP client** — done (`src/lsp.rs`, `src/problems_panel.rs`):
+  diagnostics (squiggles + Problems panel), Go to Definition (`F12`),
+  Hover, Rename Symbol (`F2`), and Quick Fix / Code Actions (`Ctrl+.`).
 - [x] **Outline for more languages** — done 2026-11-06 (`src/symbols.rs`):
   JavaScript / TypeScript (classes, members, functions, arrow functions,
   interfaces, types, enums, namespaces), C / C++ (functions, methods,
@@ -122,8 +125,8 @@ Last updated 2026-11-19.
   Markdown headings (Go to Symbol only; Go to Definition stays code-only).
 - [x] **Several Console terminals** — done 2026-11-18 (`src/console_panel.rs`):
   New terminal (`Ctrl+Shift+\``) opens another shell tab, labelled
-  Terminal N, each killed on its own. Still to do: a choice of shell
-  (`bash`, `zsh`, `fish`).
+  Terminal N, each killed on its own, plus shell selector (`bash`, `zsh`,
+  `fish`).
 
 ## Settings
 
@@ -143,8 +146,8 @@ Last updated 2026-11-19.
 ## Tech debt
 
 - [x] **Clippy on tests** — fixed: `cargo clippy --all-targets -- -D warnings`
-  is clean (struct literal in `src/console_panel.rs`). CI still runs neither
-  clippy nor `cargo fmt`, and most files are not rustfmt-clean.
+  is clean and gated in `.github/workflows/ci.yml`. Most files are not yet
+  `cargo fmt`-enforced.
 - [ ] **Flaky test** — `app::tests::test_spawn_window_starts_a_process_or_reports_why_not`
   failed once in a full run and passed alone; it runs `current_exe()`, so
   a shared or busy target dir may be the cause.

@@ -1950,6 +1950,33 @@ impl TextEditorApp {
             }
             ShortcutAction::ToggleComment => self.toggle_comment(ctx),
             ShortcutAction::SelectNextMatch => self.select_next_match(ctx),
+            ShortcutAction::SortLinesAsc => {
+                self.edit_lines(ctx, |text, sel| line_ops::sort_lines(text, sel, true));
+            }
+            ShortcutAction::SortLinesDesc => {
+                self.edit_lines(ctx, |text, sel| line_ops::sort_lines(text, sel, false));
+            }
+            ShortcutAction::TransformUppercase => {
+                self.edit_lines(ctx, |text, sel| line_ops::transform_case(text, sel, true));
+            }
+            ShortcutAction::TransformLowercase => {
+                self.edit_lines(ctx, |text, sel| line_ops::transform_case(text, sel, false));
+            }
+            ShortcutAction::JoinLines => {
+                self.edit_lines(ctx, line_ops::join_lines);
+            }
+            ShortcutAction::TrimTrailingWhitespace => {
+                if let Some(trimmed) =
+                    line_ops::trim_trailing_whitespace(&self.active_tab().text_content)
+                {
+                    let tab = self.active_tab_mut();
+                    tab.text_content = trimmed;
+                    tab.caret = tab.caret.min(tab.text_content.chars().count());
+                    self.note_edit(ctx);
+                }
+            }
+            ShortcutAction::NextGitChange => self.jump_git_change(ctx, true),
+            ShortcutAction::PrevGitChange => self.jump_git_change(ctx, false),
             ShortcutAction::GoToBracket => self.go_to_bracket(ctx),
             ShortcutAction::Fold => self.fold_at_caret(ctx, true),
             ShortcutAction::Unfold => self.fold_at_caret(ctx, false),
@@ -2155,6 +2182,27 @@ impl TextEditorApp {
         self.tabs.retain(|_| flags.next().unwrap_or(true));
     }
 
+    /// Jumps to the next (`forward = true`) or previous git diff hunk in the
+    /// active tab, wrapping at document ends.
+    pub(crate) fn jump_git_change(&mut self, ctx: &egui::Context, forward: bool) {
+        let current = self
+            .hunk_popup
+            .as_ref()
+            .filter(|p| p.tab == self.active_tab_index)
+            .map(|p| p.line)
+            .or_else(|| self.caret_position(ctx).map(|(line, _)| line))
+            .unwrap_or(1);
+        let Some(target) = self.active_tab().line_marks.step_hunk(current, forward) else {
+            return;
+        };
+        if let Some(popup) = self.hunk_popup.as_mut()
+            && popup.tab == self.active_tab_index
+        {
+            popup.line = target;
+        }
+        self.goto_line(target);
+    }
+
     /// Runs a file operation asked for in the Explorer. A delete only
     /// stores the path: the user confirms it first.
     pub fn apply_explorer_action(&mut self, action: ExplorerAction) {
@@ -2168,11 +2216,20 @@ impl TextEditorApp {
                 match made {
                     Ok(path) => {
                         self.after_file_op();
-                        if folder {
-                            if let Some(explorer) = self.explorer.as_mut() {
+                        if let Some(explorer) = self.explorer.as_mut() {
+                            let mut cur = path.parent();
+                            while let Some(ancestor) = cur {
+                                if ancestor == dir.as_path() || !ancestor.starts_with(&dir) {
+                                    break;
+                                }
+                                explorer.expand(ancestor);
+                                cur = ancestor.parent();
+                            }
+                            if folder {
                                 explorer.expand(&path);
                             }
-                        } else {
+                        }
+                        if !folder {
                             self.open_file_in_tab(path);
                         }
                     }
@@ -2491,7 +2548,7 @@ impl TextEditorApp {
 
     /// Notes that the document changed, so auto-save waits a whole pause
     /// again.
-    fn note_edit(&mut self, ctx: &egui::Context) {
+    pub(crate) fn note_edit(&mut self, ctx: &egui::Context) {
         if !self.auto_save {
             return;
         }

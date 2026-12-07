@@ -23,6 +23,8 @@ enum HunkAction {
     Close,
     Revert,
     Stage,
+    Prev,
+    Next,
 }
 
 impl TextEditorApp {
@@ -66,6 +68,7 @@ impl TextEditorApp {
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.set_max_width(560.0);
+                    let multi_hunk = self.active_tab().line_marks.hunk_lines().len() > 1;
                     ui.horizontal(|ui| {
                         let lines = &hunk.new_line_range;
                         ui.label(egui::RichText::new(format!("{}–{}", lines.start(), lines.end())).weak());
@@ -76,6 +79,22 @@ impl TextEditorApp {
                                 .clicked()
                             {
                                 action = Some(HunkAction::Close);
+                            }
+                            if multi_hunk {
+                                if ui
+                                    .add(egui::Button::new("↓").frame(false))
+                                    .on_hover_text(self.i18n.t("git.next_change"))
+                                    .clicked()
+                                {
+                                    action = Some(HunkAction::Next);
+                                }
+                                if ui
+                                    .add(egui::Button::new("↑").frame(false))
+                                    .on_hover_text(self.i18n.t("git.prev_change"))
+                                    .clicked()
+                                {
+                                    action = Some(HunkAction::Prev);
+                                }
                             }
                             if ui.small_button(self.i18n.t("scm.stage_hunk")).clicked() {
                                 action = Some(HunkAction::Stage);
@@ -130,6 +149,8 @@ impl TextEditorApp {
                 }
                 self.hunk_popup = None;
             }
+            Some(HunkAction::Prev) => self.jump_git_change(ctx, false),
+            Some(HunkAction::Next) => self.jump_git_change(ctx, true),
         }
     }
 

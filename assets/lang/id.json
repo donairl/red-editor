@@ -406,5 +406,17 @@
   "lsp.no_actions": "Tidak ada tindakan kode yang tersedia.",
   "lsp.no_server": "Tidak ada language server yang berjalan untuk file ini.",
   "lsp.applied_edits": "Perubahan diterapkan ke {count} file.",
-  "msg.formatting": "Memformat…"
+  "msg.formatting": "Memformat…",
+  "edit.sort_lines_asc": "Urutkan Baris Menaik",
+  "edit.sort_lines_desc": "Urutkan Baris Menurun",
+  "edit.uppercase": "Ubah ke Huruf Besar",
+  "edit.lowercase": "Ubah ke Huruf Kecil",
+  "edit.join_lines": "Gabungkan Baris",
+  "edit.trim_whitespace": "Hapus Spasi di Akhir Baris",
+  "git.next_change": "Perubahan Berikutnya",
+  "git.prev_change": "Perubahan Sebelumnya",
+  "status.eol_tooltip": "Ubah akhiran baris ke {target}",
+  "status.eol_converted": "Akhiran baris diubah ke {eol}.",
+  "status.spaces": "Spasi: {count}",
+  "status.tabs": "Tab"
 }

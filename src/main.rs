@@ -50,6 +50,7 @@ mod session;
 mod settings;
 mod settings_window;
 mod shortcuts;
+mod snippets;
 mod status_bar;
 mod source_control;
 mod symbols;

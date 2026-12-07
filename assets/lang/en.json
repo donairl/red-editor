@@ -406,5 +406,17 @@
   "lsp.no_actions": "No code actions available.",
   "lsp.no_server": "No language server running for this file.",
   "lsp.applied_edits": "Applied changes to {count} file(s).",
-  "msg.formatting": "Formatting…"
+  "msg.formatting": "Formatting…",
+  "edit.sort_lines_asc": "Sort Lines Ascending",
+  "edit.sort_lines_desc": "Sort Lines Descending",
+  "edit.uppercase": "Transform to Uppercase",
+  "edit.lowercase": "Transform to Lowercase",
+  "edit.join_lines": "Join Lines",
+  "edit.trim_whitespace": "Trim Trailing Whitespace",
+  "git.next_change": "Next Change",
+  "git.prev_change": "Previous Change",
+  "status.eol_tooltip": "Convert line endings to {target}",
+  "status.eol_converted": "Converted line endings to {eol}.",
+  "status.spaces": "Spaces: {count}",
+  "status.tabs": "Tab"
 }

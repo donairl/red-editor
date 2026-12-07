@@ -174,6 +174,22 @@ pub enum ShortcutAction {
     DeleteLine,
     ToggleComment,
     SelectNextMatch,
+    /// Sort selected lines (or document) ascending (`A→Z`).
+    SortLinesAsc,
+    /// Sort selected lines (or document) descending (`Z→A`).
+    SortLinesDesc,
+    /// Convert selection or word at caret to uppercase.
+    TransformUppercase,
+    /// Convert selection or word at caret to lowercase.
+    TransformLowercase,
+    /// Join selected lines (or current + next line) into one.
+    JoinLines,
+    /// Strip trailing spaces/tabs from every line in the active document.
+    TrimTrailingWhitespace,
+    /// Jump to the next git hunk in the active document.
+    NextGitChange,
+    /// Jump to the previous git hunk in the active document.
+    PrevGitChange,
     /// Put the caret by the partner of the bracket it touches.
     GoToBracket,
     /// Fold the innermost unfolded block holding the caret's line.
@@ -303,7 +319,15 @@ impl ShortcutAction {
             | AutoSave
             | NewAgentSession
             | NewFile
-            | ToggleGitLog => {
+            | ToggleGitLog
+            | SortLinesAsc
+            | SortLinesDesc
+            | TransformUppercase
+            | TransformLowercase
+            | JoinLines
+            | TrimTrailingWhitespace
+            | NextGitChange
+            | PrevGitChange => {
                 return None;
             }
         })
@@ -335,6 +359,14 @@ impl ShortcutAction {
                 | AddSelectionToAgent
                 | ToggleComment
                 | SelectNextMatch
+                | SortLinesAsc
+                | SortLinesDesc
+                | TransformUppercase
+                | TransformLowercase
+                | JoinLines
+                | TrimTrailingWhitespace
+                | NextGitChange
+                | PrevGitChange
                 | GoToBracket
                 | Fold
                 | Unfold
